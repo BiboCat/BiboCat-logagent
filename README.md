@@ -1,46 +1,82 @@
-# logagent
+# log-agent
 
 Linux 单机日志采集 agent。从**可重放的本地源**读日志，切分成记录、打标记，
 以**至少一次**方式交付给 sink，并在进程被杀、机器重启、日志轮转、
 下游故障的情况下保证**不丢**、且**重复可被 sink 消除**。
 
-需求与设计的权威文档：
+## 文档
 
-- [docs/requirements.md](docs/requirements.md) —— 要做什么、做到什么程度、怎么验收
-- [docs/architecture.md](docs/architecture.md) —— 接口契约、两个水位、状态文件格式、崩溃恢复分支
+每份文档只回答一个问题：
+
+| 文件 | 只回答 |
+|---|---|
+| [docs/requirements.md](docs/requirements.md) | 系统**必须满足什么**，以及**怎么证明**它被满足了 |
+| [docs/architecture.md](docs/architecture.md) | **怎么做到的**，以及**为什么这么选** |
+| [CHANGELOG.md](CHANGELOG.md) | 每个版本**变了什么** |
+
+「还要做什么」（待测事项、未决问题）不放文档，放仓库的 Issues。
 
 ---
 
-## 当前状态：v0 骨架
+## 术语
 
-**能跑通的**：
+| 术语 | 含义 |
+|---|---|
+| **源**（source） | 日志从哪里来。本项目只接受**可重放**的源 |
+| **流**（stream） | 一个有独立读取位置的字节序列，用 `StreamID` 标识 |
+| **游标**（cursor） | 「读到哪儿了」的不透明标记，由源自己解释，内核不解析 |
+| **记录**（record） | 从流中切分出来的、边界完整的一条日志（可能跨多行） |
+| **`epoch`** | 位置语义的代际编号。源被轮转 / 截断 / inode 复用时自增 |
+| **幂等键** | `(StreamID, Epoch, Offset, Length)` 四元组的摘要，用于去重 |
+| **水位**（watermark） | 一个进度值。本项目有两个：读取水位、确认水位 |
+| **sink** | 日志的下游终点 |
+| **死信队列**（DLQ） | 永久失败的记录的去处，防止一条毒记录堵死整条流 |
+| **lag** | 源端已经产生、但还没被 sink 确认的数据量（字节或秒） |
+
+---
+
+## 当前状态与里程碑
+
+**v0 骨架已经能跑通的**：
 
 - 读单个日志文件（轮询，无 inotify）
 - 按行切分，半条记录不产出
 - 位置持久化（append-only + CRC + 撕裂尾部丢弃）
-- 崩溃后续读，`epoch` 处理截断/inode 复用
+- 崩溃后续读，`epoch` 处理截断 / inode 复用
 - 三个 sink：`stdout`、`recorder`（不去重，测试用）、`file`（一条一文件，精确幂等）
 - 优雅退出（`SIGTERM`，5 秒上限）
 - 核心不变量的单元测试
 
-**明确还没做的**（都已在文档里标了 v1）：
+| 能力 | v0 | v1 | v2 | v3 | v4 |
+|---|:--:|:--:|:--:|:--:|:--:|
+| 源：日志文件（轮询） | ✅ | ✅ | ✅ | ✅ | ✅ |
+| 源：日志文件（inotify + 完整轮转） | | ✅ | ✅ | ✅ | ✅ |
+| 源：容器 CRI 日志 | | | ✅ | ✅ | ✅ |
+| 源：journald | | | | ✅ | ✅ |
+| 源：网络 push | | | | | ✅ |
+| 记录切分：行 | ✅ | ✅ | ✅ | ✅ | ✅ |
+| 记录切分：多行 + 静默超时 | | ✅ | ✅ | ✅ | ✅ |
+| 断点续读（状态持久化） | ✅ | ✅ | ✅ | ✅ | ✅ |
+| WAL | | ⚠️ 按需 | ✅ | ✅ | ✅ |
+| 死信队列 | | ✅ | ✅ | ✅ | ✅ |
+| sink：stdout | ✅ | ✅ | ✅ | ✅ | ✅ |
+| sink：recorder（测试用） | ✅ | ✅ | ✅ | ✅ | ✅ |
+| sink：本地文件（精确幂等） | ✅ | ✅ | ✅ | ✅ | ✅ |
+| sink：HTTP 通用 | | ✅ | ✅ | ✅ | ✅ |
+| sink：ES / S3 | | | ✅ | ✅ | ✅ |
+| sink：Kafka（声明 None） | | | | ✅ | ✅ |
+| 发布：systemd unit + 打包 | | ✅ | ✅ | ✅ | ✅ |
+| 自监控指标 | 部分 | ✅ | ✅ | ✅ | ✅ |
 
-| 缺口 | 影响 | 对应需求 |
-|---|---|---|
-| 死信队列 | 一条毒记录会堵死整条流 | FR-7 / D6 |
-| 重试与退避 | sink 抖动会导致进程重启 | FR-6 |
-| 多行记录 | 栈追踪会被拆成多条 | FR-4 |
-| inotify | 只有轮询延迟 | FR-2 |
-| 多流并发 | v0 单源单流 | architecture §6 |
-| WAL | 无（依赖源端保留期） | requirements §8 |
-| 轮转的完整跟随 | 只做检测，未做"排空旧 inode" | FR-3 |
-| 指标导出 | 仅日志 | FR-9 |
+**v0 缺口的后果，按严重程度排序**（对应 [requirements](docs/requirements.md) 的条目）：
+
+- **没有死信队列**（FR-7）：一条被 sink 永久拒绝的记录会堵死整条流。最该先补。
+- **轮转只做检测，没做「排空旧 inode」**（FR-3）：rename 之后写入方可能还持有旧文件。
+- **多行记录不支持**（FR-4）：栈追踪会被拆成多条。
+- **只有轮询，没有 inotify**（FR-2）：延迟上限等于轮询间隔。
 
 超长行（> `max_line_bytes`）当前会**报错停下**并指明原因，而不是静默截断——
-故意选这个方向，因为截断会产出内容错误的记录且事后极难发现。
-
-**v0 的定位是：把最难的状态机和崩溃恢复在零并发下跑对。**
-并发、inotify、WAL 都是后面增量加的东西，它们不该和"正确性"同时学。
+因为截断会产出内容错误的记录且事后极难发现。
 
 ---
 
@@ -54,7 +90,7 @@ make cross          # → bin/logagent-linux-amd64 / arm64
 # 校验配置
 ./bin/logagent --check --config configs/logagent.example.json
 
-# 跑单元测试（其中 -race 会抓并发 bug）
+# 跑单元测试
 make test
 
 # 跑混沌测试：随机 kill -9 后验证不丢不重
@@ -101,36 +137,13 @@ tools/chaos/           混沌测试工装（Python）
 
 ---
 
-## 六条不变量
+## 技术选型
 
-改代码前请对照。任何改动违反其中一条即为缺陷。
-
-| | 不变量 | 违反后果 |
-|---|---|---|
-| **I1** | 持久化进度只在 sink 返回成功之后推进 | 丢数据 |
-| **I2** | WAL 回收只跟随确认水位，不跟随读取水位 | 丢数据 |
-| **I3** | 每个流的进度单调且**连续**，跳批即报错 | 静默丢数据 |
-| **I4** | 持久化进度必须落在记录边界上 | 恢复时产出截断记录 |
-| **I5** | 幂等键必须稳定，任何时候重算结果相同 | 去重失效 |
-| **I6** | 状态损坏时回退（重复）而非前进（丢失） | 丢数据 |
-
-这些不是口号，是能被测试证明的：
-
-- I1 / I3 → `internal/state/state_test.go`（`ErrGap` 拒绝推进）
-- I4 → `internal/frame/frame_test.go`（半条记录不产出、Width 记账自洽）
-- I5 → `internal/record/record_test.go`（键与内容无关、不同元组不碰撞）
-- I6 → `internal/state/store_file_test.go`（撕裂尾部被丢弃）
-
----
-
-## 建议的阅读顺序
-
-1. [docs/requirements.md §4](docs/requirements.md) —— 为什么"恰好一次"做不到
-2. [docs/architecture.md §3](docs/architecture.md) —— 两个水位
-3. `internal/state/state.go` —— 唯一能推进进度的 API
-4. `internal/pipeline/pipeline.go` —— 那五行顺序
-5. `internal/frame/frame.go` —— 半条记录为什么不能产出
-6. `tools/chaos/check.py` —— "不丢不重"到底怎么判定
+| 选择 | 理由 |
+|---|---|
+| **Go** | 瓶颈是把混沌工装建起来跑起来，不是极限性能；多流并发的形状与 Go 天然匹配；单静态二进制、交叉编译省事；生态里 Filebeat / Promtail 都是 Go，有大量前例可查 |
+| **零第三方依赖** | 构建不需要网络，审计面小。配置用标准库 `encoding/json` |
+| **编译期插件** | sink / source 用接口 + `switch` 分发，不做 `.so` 动态加载——避免 ABI、跨库内存管理、卸载时序问题 |
 
 ---
 
@@ -138,6 +151,18 @@ tools/chaos/           混沌测试工装（Python）
 
 目标：Linux（systemd 系），x86_64 / arm64，内核 ≥ 4.18。
 
-开发可以在 Windows/macOS 上做：平台相关代码被隔离在
+开发可以在 Windows / macOS 上做：平台相关代码被隔离在
 `internal/source/logfile/stat_linux.go`，并带 `!linux` 降级实现。
 混沌测试需要 Linux（用到 `SIGKILL` 与 POSIX 文件语义），建议用 WSL 或容器。
+
+---
+
+## 阅读顺序
+
+1. [术语](#术语) —— 先建立共同词汇
+2. [requirements.md#2-对外承诺](docs/requirements.md#2-对外承诺) —— 为什么"恰好一次"做不到
+3. [architecture.md#2-核心不变量](docs/architecture.md#2-核心不变量) —— 六条宪法
+4. [architecture.md#4-两个水位](docs/architecture.md#4-两个水位) —— 设计的枢纽
+5. `internal/state/state.go` —— 唯一能推进进度的 API
+6. `internal/pipeline/pipeline.go` —— 那五行顺序
+7. `tools/chaos/check.py` —— "不丢不重"到底怎么判定

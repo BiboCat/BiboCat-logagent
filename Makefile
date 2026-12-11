@@ -8,9 +8,9 @@ BIN_DIR := bin
 VERSION ?= 0.1.0-dev
 LDFLAGS := -s -w -X logagent/internal/version.Version=$(VERSION)
 
-.PHONY: all build cross test test-race vet fmt chaos clean check
+.PHONY: all build cross test test-race vet fmt fmt-check docs chaos check clean
 
-all: vet test build
+all: fmt-check vet docs test build
 
 ## 编译本机平台
 build:
@@ -38,7 +38,18 @@ vet:
 	go vet ./...
 
 fmt:
-	gofmt -l -w .
+	gofmt -w .
+
+## 只检查不修改（CI 用这个；本地想自动改就用 make fmt）
+fmt-check:
+	@out="$$(gofmt -l .)"; \
+	if [ -n "$$out" ]; then \
+		echo "以下文件未格式化，请执行 make fmt："; echo "$$out"; exit 1; \
+	fi
+
+## 检查文档间的链接与锚点（防止出现悬空引用）
+docs:
+	python3 tools/checkdocs.py
 
 ## 混沌测试：随机 kill -9 后验证不丢不重
 chaos: build
