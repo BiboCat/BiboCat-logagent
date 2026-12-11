@@ -1,0 +1,26 @@
+{
+  "instance_id": "web-01",
+  "state_dir": "./state",
+  "max_line_bytes": 1048576,
+
+  "sources": [
+    {
+      "path": "/var/log/app/app.log",
+      "tags": {
+        "env": "prod",
+        "service": "app"
+      }
+    }
+  ],
+
+  "sink": {
+    "type": "stdout",
+    "dir": ""
+  },
+
+  "batch": {
+    "max_records": 1000,
+    "max_bytes": 4194304,
+    "max_delay_ms": 200
+  }
+}

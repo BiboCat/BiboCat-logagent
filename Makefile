@@ -1,0 +1,53 @@
+# logagent 构建与测试
+#
+# 注意：这个 Makefile 面向 Linux/macOS 或 WSL。在原生 Windows 上
+# 请直接调用 go 命令（见 README「快速开始」）。
+
+BINARY  := logagent
+BIN_DIR := bin
+VERSION ?= 0.1.0-dev
+LDFLAGS := -s -w -X logagent/internal/version.Version=$(VERSION)
+
+.PHONY: all build cross test test-race vet fmt chaos clean check
+
+all: vet test build
+
+## 编译本机平台
+build:
+	@mkdir -p $(BIN_DIR)
+	CGO_ENABLED=0 go build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/$(BINARY) ./cmd/logagent
+	@echo "built $(BIN_DIR)/$(BINARY)"
+
+## 交叉编译目标平台
+cross:
+	@mkdir -p $(BIN_DIR)
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" \
+		-o $(BIN_DIR)/$(BINARY)-linux-amd64 ./cmd/logagent
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$(LDFLAGS)" \
+		-o $(BIN_DIR)/$(BINARY)-linux-arm64 ./cmd/logagent
+	@echo "built $(BIN_DIR)/$(BINARY)-linux-{amd64,arm64}"
+
+## 单元测试（含竞态检测——这是 Go 最值钱的工具，别省）
+test:
+	go test ./...
+
+test-race:
+	go test -race ./...
+
+vet:
+	go vet ./...
+
+fmt:
+	gofmt -l -w .
+
+## 混沌测试：随机 kill -9 后验证不丢不重
+chaos: build
+	python3 tools/chaos/run.py --binary ./$(BIN_DIR)/$(BINARY)
+
+## 只校验示例配置
+check:
+	./$(BIN_DIR)/$(BINARY) --check --config configs/logagent.example.json
+
+clean:
+	rm -rf $(BIN_DIR)
+	go clean -testcache

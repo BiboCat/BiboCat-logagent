@@ -1,0 +1,214 @@
+package state
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"hash/crc32"
+	"io"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"logagent/internal/record"
+	"logagent/internal/source"
+	"logagent/internal/version"
+)
+
+// castagnoli 是 CRC32C 的多项式表。选 CRC32C 而不是 IEEE 802.3，
+// 是因为它在磁盘和网络硬件上有加速支持，且检测突发错误的能力更好。
+var castagnoli = crc32.MakeTable(crc32.Castagnoli)
+
+// wirePosition 是 state.log 里一行的磁盘格式。
+//
+// 格式版本写在 version.SchemaVersion 里。改动任何字段语义都要 +1，
+// 并在 Load 里提供迁移路径。
+type wirePosition struct {
+	V       int             `json:"v"`
+	Stream  record.StreamID `json:"stream"`
+	Epoch   uint64          `json:"epoch"`
+	Cursor  source.Cursor   `json:"cursor"`
+	Offset  uint64          `json:"offset"`
+	Updated time.Time       `json:"updated"`
+	CRC     string          `json:"crc"`
+}
+
+// computeCRC 计算该行的校验和。
+//
+// 注意：CRC 覆盖除 crc 字段本身之外的规范化 JSON。json.Marshal 的字段
+// 顺序由 struct 定义顺序决定，是确定性的，所以同一行任何一次计算都相同。
+// 用值接收者是为了让调用方不必先清空自己的 CRC 字段。
+func (w wirePosition) computeCRC() (string, error) {
+	w.CRC = ""
+	b, err := json.Marshal(w)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%08x", crc32.Checksum(b, castagnoli)), nil
+}
+
+// FileStore 是 append-only 的进度存储。
+//
+// 为什么不是"原地改写一个文件"：原地改写被撕裂会一次性毁掉所有流的
+// 进度；append 最坏只毁最后一行。这个差别在断电时是致命的。
+type FileStore struct {
+	mu   sync.Mutex
+	path string
+	f    *os.File
+}
+
+// OpenFileStore 打开（或创建）目录下的 state.log。
+func OpenFileStore(dir string) (*FileStore, error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("state: mkdir %s: %w", dir, err)
+	}
+	return &FileStore{path: filepath.Join(dir, "state.log")}, nil
+}
+
+// Load 读取全部进度。
+//
+// 恢复策略（不变量 I6）：遇到第一个不完整或校验失败的行就停下，
+// 丢弃该行及其之后的所有内容，并截断文件。用更早的进度重读，
+// 会产生重复，但重复会被 sink 的幂等键吃掉；而如果往前走，
+// 就是永久丢失。**宁可重，不可丢。**
+func (s *FileStore) Load() (map[record.StreamID]Position, error) {
+	out := make(map[record.StreamID]Position)
+
+	f, err := os.Open(s.path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return out, nil
+		}
+		return nil, fmt.Errorf("state: open %s: %w", s.path, err)
+	}
+	defer f.Close()
+
+	var goodLen int64
+	br := bufio.NewReader(f)
+	for {
+		line, readErr := br.ReadBytes('\n')
+
+		// 没有以换行结尾的行一定是撕裂的尾巴。即使 JSON 恰好能解析，
+		// 也不能信任——因为无法确认它是否被完整写出过。
+		if len(line) > 0 && line[len(line)-1] == '\n' {
+			if pos, ok := decodeLine(line); ok {
+				out[pos.Stream] = pos
+				goodLen += int64(len(line))
+			} else {
+				break
+			}
+		} else if len(line) > 0 {
+			break
+		}
+
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			return nil, fmt.Errorf("state: read %s: %w", s.path, readErr)
+		}
+	}
+
+	// 截掉脏尾部，避免它每次启动都被重新扫描，也避免下次 append 接在垃圾后面。
+	if fi, statErr := f.Stat(); statErr == nil && fi.Size() > goodLen {
+		if err := os.Truncate(s.path, goodLen); err != nil {
+			return nil, fmt.Errorf("state: truncate torn tail: %w", err)
+		}
+	}
+
+	return out, nil
+}
+
+// decodeLine 解析一行。返回 ok=false 表示这一行不可信。
+func decodeLine(line []byte) (Position, bool) {
+	line = bytes.TrimSuffix(line, []byte("\n"))
+	if len(line) == 0 {
+		return Position{}, false
+	}
+
+	var w wirePosition
+	if err := json.Unmarshal(line, &w); err != nil {
+		return Position{}, false
+	}
+	if w.V != version.SchemaVersion {
+		// 版本不匹配属于 R10 分支。v0 直接判为不可信，
+		// 让调用方按 I6 回退；v1 起在这里插入迁移。
+		return Position{}, false
+	}
+	want, err := w.computeCRC()
+	if err != nil || want != w.CRC {
+		return Position{}, false
+	}
+
+	return Position{
+		Stream:  w.Stream,
+		Epoch:   w.Epoch,
+		Cursor:  w.Cursor,
+		Offset:  w.Offset,
+		Updated: w.Updated,
+	}, true
+}
+
+// Append 追加一条进度并 fsync。
+//
+// fsync 必须在返回之前完成：调用方（Tracker.Acknowledge）会把这当成
+// "进度已经成立"的信号，之后可能就去回收上游缓冲了。如果这里不落盘，
+// 崩溃时那批记录会既不在源文件的重读区间里、也没进 sink —— 直接丢数据。
+//
+// 用 fsync 而不是 fdatasync 是保守选择：保证更强，代价是略微多刷元数据。
+// 组提交（每 50–200ms 批量刷）是后续优化方向，见 architecture.md §4.4。
+func (s *FileStore) Append(p Position) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.f == nil {
+		f, err := os.OpenFile(s.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil {
+			return fmt.Errorf("state: open for append: %w", err)
+		}
+		s.f = f
+	}
+
+	w := wirePosition{
+		V:       version.SchemaVersion,
+		Stream:  p.Stream,
+		Epoch:   p.Epoch,
+		Cursor:  p.Cursor,
+		Offset:  p.Offset,
+		Updated: p.Updated,
+	}
+	crc, err := w.computeCRC()
+	if err != nil {
+		return fmt.Errorf("state: compute crc: %w", err)
+	}
+	w.CRC = crc
+
+	b, err := json.Marshal(w)
+	if err != nil {
+		return fmt.Errorf("state: marshal: %w", err)
+	}
+	b = append(b, '\n')
+
+	if _, err := s.f.Write(b); err != nil {
+		return fmt.Errorf("state: write: %w", err)
+	}
+	if err := s.f.Sync(); err != nil {
+		return fmt.Errorf("state: fsync: %w", err)
+	}
+	return nil
+}
+
+// Close 关闭文件句柄。
+func (s *FileStore) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.f == nil {
+		return nil
+	}
+	err := s.f.Close()
+	s.f = nil
+	return err
+}

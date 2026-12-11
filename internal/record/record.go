@@ -1,0 +1,94 @@
+// Package record 定义 agent 内部流转的最小数据单元，以及它的幂等键。
+//
+// 这个包是依赖图的叶子：它不知道 inode、不知道路径、不知道文件格式，
+// 也不 import 任何其他内部包。任何想在这里引入"源"或"sink"概念的想法
+// 都应该被拒绝——那会让依赖方向倒转。
+package record
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"time"
+)
+
+// StreamID 标识一条"日志流"——可以理解为"一个有独立读取位置的字节序列"。
+//
+// 它必须在进程重启、机器重启之后保持不变，否则断点续读就失效了。
+// 建议格式：<kind>://<instance_id>@<locator>，例如
+//
+//	file://7f3a9c@/var/log/app/app.log
+//
+// 注意：StreamID 必须包含 instance_id，否则两台机器采集同名路径的日志时，
+// sink 端会把它们误判为同一条流，去重键会碰撞，导致真实数据被当成重复丢掉。
+type StreamID string
+
+// Record 是一条已经从源端切分出来的、边界完整的日志记录。
+//
+// "边界完整"是硬要求：绝不能产出半条记录。半条记录的字节必须留在
+// Framer 的待处理缓冲里，等下一次读到数据再补齐（见 internal/frame）。
+type Record struct {
+	// Stream 是来源流。
+	Stream StreamID `json:"stream"`
+
+	// Epoch 在源被轮转、截断、inode 复用等"位置语义失效"的事件上自增。
+	// 它让 (Stream, Epoch, Offset) 三元组在时间维度上是唯一的。
+	Epoch uint64 `json:"epoch"`
+
+	// Offset 是这条记录在源中的起始字节偏移（相对于该 epoch 的起点）。
+	Offset uint64 `json:"offset"`
+
+	// Length 是这条记录的字节长度。Offset+Length 就是这条记录之后的读取位置。
+	Length int `json:"length"`
+
+	// Data 是记录内容，不含行分隔符。
+	Data []byte `json:"data"`
+
+	// ReadAt 是 agent 读到它的时刻，不是日志行里的业务时间。
+	//
+	// 追平积压时，ReadAt 会集中在恢复那一刻，因此永远不要把它当业务时间用。
+	// 真正的业务时间应该由 sink 侧从 Data 中解析（如果日志里带了）。
+	ReadAt time.Time `json:"read_at"`
+}
+
+// Key 是去重用的位置派生键。
+//
+// 为什么不用内容哈希：真实系统里同一条 error 每秒重复上千次是常态。
+// 按内容去重会把合法的重复吞掉——那是伪装成去重的数据丢失。
+// 位置派生键对"重放"幂等，对"内容重复"无感。
+type Key struct {
+	Stream StreamID
+	Epoch  uint64
+	Offset uint64
+	Length int
+}
+
+// Key 返回该记录的去重键。
+func (r Record) Key() Key {
+	return Key{
+		Stream: r.Stream,
+		Epoch:  r.Epoch,
+		Offset: r.Offset,
+		Length: r.Length,
+	}
+}
+
+// End 返回这条记录之后的读取位置（即记录区间 [Offset, End)）。
+func (r Record) End() uint64 {
+	return r.Offset + uint64(r.Length)
+}
+
+// ID 返回 Key 的稳定字符串形式，供需要"按 id 写入"的 sink 使用
+// （例如 Elasticsearch 的 _id、S3 的对象名、本地文件 sink 的文件名）。
+//
+// 用 sha256 是为了得到定长、URL 安全、文件系统安全的字符串。
+//
+// 关键性质（不变量 I5）：同一条记录无论被重算多少次、在哪个进程里算，
+// 结果必须完全相同。因此这里绝不能掺入时间、随机数、进程号等任何
+// 非确定性成分。
+func (k Key) ID() string {
+	h := sha256.New()
+	// 用 NUL 作为分隔符，避免 ("ab", 1) 与 ("a", 21) 这类拼接歧义。
+	fmt.Fprintf(h, "%s\x00%d\x00%d\x00%d", k.Stream, k.Epoch, k.Offset, k.Length)
+	return hex.EncodeToString(h.Sum(nil))
+}
