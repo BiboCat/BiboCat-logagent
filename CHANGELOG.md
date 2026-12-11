@@ -5,11 +5,11 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
-约定：
-
 - 类别固定为 `Added` / `Changed` / `Deprecated` / `Removed` / `Fixed` / `Security`
+
 - **状态文件格式变更**必须在 `Changed` 里显式标注 `state-schema`，
   因为它是唯一需要写迁移代码的变更（见 architecture.md §6）
+
 - 破坏「不变量」的变更不允许发布，只允许修
 
 ---
