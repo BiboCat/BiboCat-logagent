@@ -1,0 +1,377 @@
+package pipeline
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"log/slog"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"logagent/internal/record"
+	"logagent/internal/sink"
+	"logagent/internal/source"
+	"logagent/internal/state"
+)
+
+type fakeStep struct {
+	data []byte
+	cur  source.Cursor
+	err  error
+}
+
+type fakeSource struct {
+	id record.StreamID
+
+	mu         sync.Mutex
+	steps      []fakeStep
+	idx        int
+	resumes    []source.Cursor
+	resumeErrs []error
+	lag        int64
+	hasLag     bool
+}
+
+func newFakeSource(id record.StreamID, steps ...fakeStep) *fakeSource {
+	return &fakeSource{id: id, steps: steps}
+}
+
+func (f *fakeSource) ID() record.StreamID { return f.id }
+
+func (f *fakeSource) Resume(c source.Cursor) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.resumes = append(f.resumes, c)
+	if len(f.resumeErrs) > 0 {
+		err := f.resumeErrs[0]
+		f.resumeErrs = f.resumeErrs[1:]
+		return err
+	}
+	return nil
+}
+
+func (f *fakeSource) Next(ctx context.Context) ([]byte, source.Cursor, error) {
+	f.mu.Lock()
+	if f.idx < len(f.steps) {
+		st := f.steps[f.idx]
+		f.idx++
+		f.mu.Unlock()
+		return st.data, st.cur, st.err
+	}
+	f.mu.Unlock()
+
+	<-ctx.Done()
+	return nil, "", ctx.Err()
+}
+
+func (f *fakeSource) Close() error { return nil }
+
+func (f *fakeSource) LagBytes() (int64, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.lag, f.hasLag
+}
+
+func (f *fakeSource) resumeCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.resumes)
+}
+
+type fakeSink struct {
+	mu      sync.Mutex
+	batches [][]record.Record
+	err     error
+	written chan []record.Record
+}
+
+func newFakeSink() *fakeSink {
+	return &fakeSink{written: make(chan []record.Record, 16)}
+}
+
+func (s *fakeSink) Name() string                  { return "fake" }
+func (s *fakeSink) Idempotency() sink.Idempotency { return sink.None }
+
+func (s *fakeSink) Write(ctx context.Context, batch []record.Record) error {
+	s.mu.Lock()
+	err := s.err
+	cp := append([]record.Record(nil), batch...)
+	s.batches = append(s.batches, cp)
+	s.mu.Unlock()
+
+	if err != nil {
+		return err
+	}
+	s.written <- cp
+	return nil
+}
+
+func (s *fakeSink) Close(ctx context.Context) error { return nil }
+
+func (s *fakeSink) batch(i int) []record.Record {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if i >= len(s.batches) {
+		return nil
+	}
+	return s.batches[i]
+}
+
+func testLogger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelDebug}))
+}
+
+func newTracker(t *testing.T) *state.Tracker {
+	t.Helper()
+	store, err := state.OpenFileStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenFileStore: %v", err)
+	}
+	tr, err := state.New(store)
+	if err != nil {
+		t.Fatalf("state.New: %v", err)
+	}
+	t.Cleanup(func() { _ = tr.Close() })
+	return tr
+}
+
+func runInBackground(t *testing.T, p *Pipeline, ctx context.Context) <-chan error {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() { done <- p.Run(ctx) }()
+	return done
+}
+
+func TestRunDeliversAndAcks(t *testing.T) {
+	const stream = record.StreamID("file://test@/var/log/app.log")
+	src := newFakeSource(stream, fakeStep{
+		data: []byte("one\r\ntwo\n"),
+		cur:  "c1",
+	})
+	snk := newFakeSink()
+	tr := newTracker(t)
+
+	p := New(src, snk, tr, testLogger())
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := runInBackground(t, p, ctx)
+
+	var batch []record.Record
+	select {
+	case batch = <-snk.written:
+	case <-time.After(2 * time.Second):
+		t.Fatal("等待 sink 写入超时")
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	if len(batch) != 2 {
+		t.Fatalf("batch len = %d，期望 2", len(batch))
+	}
+	if batch[0].Offset != 0 || batch[0].Length != 3 || batch[0].Width != 5 || string(batch[0].Data) != "one" {
+		t.Fatalf("第一条字段错误：%+v", batch[0])
+	}
+	if batch[1].Offset != 5 || batch[1].Length != 3 || batch[1].Width != 4 || string(batch[1].Data) != "two" {
+		t.Fatalf("第二条字段错误：%+v（CRLF 偏移必须是 5）", batch[1])
+	}
+
+	pos, ok := tr.Position(stream)
+	if !ok {
+		t.Fatal("Acknowledge 后应有持久位置")
+	}
+	if pos.Cursor != "c1" || pos.Offset != 9 || pos.Epoch != 0 {
+		t.Fatalf("持久位置错误：%+v", pos)
+	}
+
+	st := p.Snapshot()
+	if st.BytesRead != 9 || st.RecordsRead != 2 || st.LastAckAt.IsZero() {
+		t.Fatalf("统计错误：%+v", st)
+	}
+}
+
+func TestRunSinkTemporaryErrorDoesNotAck(t *testing.T) {
+	const stream = record.StreamID("s")
+	src := newFakeSource(stream, fakeStep{data: []byte("a\n"), cur: "c1"})
+	snk := newFakeSink()
+	snk.err = &sink.SinkError{Op: "test", Failure: sink.Retryable, Err: errors.New("boom")}
+	tr := newTracker(t)
+
+	p := New(src, snk, tr, testLogger())
+	err := p.Run(context.Background())
+	if err == nil {
+		t.Fatal("sink 失败时 Run 应返回错误")
+	}
+	var swe *SinkWriteError
+	if !errors.As(err, &swe) || swe.Failure != sink.Retryable {
+		t.Fatalf("期望可重试的 SinkWriteError，实际 %v", err)
+	}
+	if _, ok := tr.Position(stream); ok {
+		t.Fatal("sink 失败时绝不能推进持久位置")
+	}
+	if st := p.Snapshot(); st.SendFailures != 1 {
+		t.Fatalf("SendFailures = %d，期望 1", st.SendFailures)
+	}
+}
+
+func TestRunSinkPermanentError(t *testing.T) {
+	const stream = record.StreamID("s")
+	src := newFakeSource(stream, fakeStep{data: []byte("a\n"), cur: "c1"})
+	snk := newFakeSink()
+	snk.err = &sink.SinkError{Op: "test", Failure: sink.Permanent, Err: errors.New("bad record")}
+	tr := newTracker(t)
+
+	err := New(src, snk, tr, testLogger()).Run(context.Background())
+	var swe *SinkWriteError
+	if !errors.As(err, &swe) || swe.Failure != sink.Permanent {
+		t.Fatalf("期望 Permanent SinkWriteError，实际 %v", err)
+	}
+}
+
+func TestRunRotationResetsEpoch(t *testing.T) {
+	const stream = record.StreamID("s")
+	src := newFakeSource(stream,
+		fakeStep{data: []byte("a\n"), cur: "c1"},
+		fakeStep{err: source.ErrReset},
+		fakeStep{data: []byte("b\n"), cur: "c2"},
+	)
+	snk := newFakeSink()
+	tr := newTracker(t)
+
+	p := New(src, snk, tr, testLogger())
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := runInBackground(t, p, ctx)
+
+	first := <-snk.written
+	second := <-snk.written
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	if first[0].Epoch != 0 || second[0].Epoch != 1 {
+		t.Fatalf("epoch 未自增：first=%d second=%d", first[0].Epoch, second[0].Epoch)
+	}
+	if first[0].Offset != 0 || second[0].Offset != 0 {
+		t.Fatalf("新 epoch 必须从 0 开始：first=%d second=%d", first[0].Offset, second[0].Offset)
+	}
+	pos, _ := tr.Position(stream)
+	if pos.Epoch != 1 || pos.Cursor != "c2" || pos.Offset != 2 {
+		t.Fatalf("Reset 后位置错误：%+v", pos)
+	}
+	if st := p.Snapshot(); st.EpochBumps != 1 {
+		t.Fatalf("EpochBumps = %d，期望 1", st.EpochBumps)
+	}
+}
+
+func TestRunStartupSourceGone(t *testing.T) {
+	const stream = record.StreamID("s")
+	src := newFakeSource(stream)
+	src.resumeErrs = []error{source.ErrSourceGone}
+	tr := newTracker(t)
+
+	err := New(src, newFakeSink(), tr, testLogger()).Run(context.Background())
+	if !errors.Is(err, source.ErrSourceGone) {
+		t.Fatalf("期望 ErrSourceGone，实际 %v", err)
+	}
+}
+
+func TestRunWaitsForPathAfterRotation(t *testing.T) {
+	const stream = record.StreamID("s")
+	src := newFakeSource(stream,
+		fakeStep{data: []byte("a\n"), cur: "c1"},
+		fakeStep{err: source.ErrReset},
+		fakeStep{data: []byte("b\n"), cur: "c2"},
+	)
+	// 第一次 Resume 成功，轮转后的 Resume("") 先遇到“路径还没出现”，再成功。
+	src.resumeErrs = []error{nil, source.ErrSourceGone}
+	snk := newFakeSink()
+	tr := newTracker(t)
+
+	p := New(src, snk, tr, testLogger())
+	p.resumeRetryInterval = time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := runInBackground(t, p, ctx)
+
+	<-snk.written
+	<-snk.written
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := src.resumeCount(); got < 3 {
+		t.Fatalf("轮转后应重试 Resume，实际调用 %d 次", got)
+	}
+}
+
+func TestLogStatsContainsRequiredFields(t *testing.T) {
+	const stream = record.StreamID("s")
+	src := newFakeSource(stream)
+	src.lag = 42
+	src.hasLag = true
+
+	var buf bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	p := New(src, newFakeSink(), newTracker(t), log)
+
+	p.addBytes(10)
+	p.addRecords(2)
+	p.addEpochBump()
+	p.addSendFailure()
+	p.markAck()
+	p.LogStats("sigusr1")
+
+	out := buf.String()
+	for _, want := range []string{
+		"heartbeat", "trigger=sigusr1", "bytes_read=10", "records_read=2",
+		"lag_bytes=42", "epoch_bumps=1", "send_failures=1", "last_ack_at=",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("心跳日志缺少 %q：%s", want, out)
+		}
+	}
+	if strings.Contains(out, "last_ack_at=never") {
+		t.Fatalf("ack 后 last_ack_at 不应是 never：%s", out)
+	}
+}
+
+// TestHeartbeatTicker 验证定时器确实会输出，而不是只有 SIGUSR1 能用。
+func TestHeartbeatTicker(t *testing.T) {
+	const stream = record.StreamID("s")
+	src := newFakeSource(stream)
+	var buf syncBuffer
+	log := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	p := New(src, newFakeSink(), newTracker(t), log)
+	p.heartbeatInterval = 5 * time.Millisecond
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	p.heartbeatLoop(ctx)
+
+	if !strings.Contains(buf.String(), "trigger=timer") {
+		t.Fatalf("心跳定时器没有输出：%s", buf.String())
+	}
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}

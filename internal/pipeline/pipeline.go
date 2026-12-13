@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	"logagent/internal/frame"
@@ -23,24 +24,65 @@ import (
 	"logagent/internal/state"
 )
 
+// resumeRetryInterval 是“轮转后目标文件还没出现”时的重试间隔。
+// Source 自身会等待路径消失；这里只处理检测到轮转后、Resume 那一瞬间
+// 新文件还没创建出来的竞态。
+const defaultResumeRetryInterval = 200 * time.Millisecond
+
 // Pipeline 编排一个流的采集。
 type Pipeline struct {
 	src source.Source
 	snk sink.Sink
 	st  *state.Tracker
 	log *slog.Logger
+
+	mu                  sync.Mutex
+	stats               Stats
+	heartbeatInterval   time.Duration
+	resumeRetryInterval time.Duration
 }
 
 // New 创建 Pipeline。
 func New(src source.Source, snk sink.Sink, st *state.Tracker, log *slog.Logger) *Pipeline {
-	return &Pipeline{src: src, snk: snk, st: st, log: log}
+	return &Pipeline{
+		src:                 src,
+		snk:                 snk,
+		st:                  st,
+		log:                 log,
+		heartbeatInterval:   time.Minute,
+		resumeRetryInterval: defaultResumeRetryInterval,
+	}
 }
+
+// SinkWriteError 把 sink 失败的分类带到 main，用于退出码映射。
+//
+// 为什么不在 pipeline 里直接 os.Exit：pipeline 是库，退出策略属于
+// main；否则单元测试无法观察“永久失败”和“暂时失败”的区别。
+type SinkWriteError struct {
+	Failure sink.Failure
+	Hint    time.Duration
+	Err     error
+}
+
+func (e *SinkWriteError) Error() string {
+	if e.Failure == sink.Permanent {
+		return fmt.Sprintf("pipeline: permanent sink failure (DLQ not implemented yet): %v", e.Err)
+	}
+	return fmt.Sprintf("pipeline: sink write failed (failure=%v hint=%v): %v",
+		e.Failure, e.Hint, e.Err)
+}
+
+func (e *SinkWriteError) Unwrap() error { return e.Err }
 
 // Run 持续采集直到 ctx 取消或遇到终止性错误。
 //
 // 启动时与运行中的分支选择对应 docs/architecture.md §5 的 R1–R10。
 func (p *Pipeline) Run(ctx context.Context) error {
 	stream := p.src.ID()
+
+	hbCtx, hbCancel := context.WithCancel(ctx)
+	defer hbCancel()
+	go p.heartbeatLoop(hbCtx)
 
 	// R1：没有持久化记录就是从未开始过。
 	pos, ok := p.st.Position(stream)
@@ -60,14 +102,22 @@ func (p *Pipeline) Run(ctx context.Context) error {
 			if rerr := p.st.Reset(ctx, stream, err.Error()); rerr != nil {
 				return fmt.Errorf("pipeline: reset state: %w", rerr)
 			}
-			if rerr := p.src.Resume(""); rerr != nil {
+			p.addEpochBump()
+			// 源刚刚还存在，只是位置语义失效；如果此刻新文件还没
+			// 创建出来，等它出现，不要把“轮转窗口”当成永久错误。
+			if rerr := p.resumeWithWait(ctx, ""); rerr != nil {
+				if ctx.Err() != nil {
+					return nil
+				}
 				return fmt.Errorf("pipeline: resume from scratch: %w", rerr)
 			}
 
 		case errors.Is(err, source.ErrSourceGone):
-			// R3：源不存在。标记后结束这个流，不阻塞其他流。
-			p.log.Warn("source is gone", "stream", stream)
-			return nil
+			// R3：启动时源不存在。交给 main 映射退出码 3，
+			// 由 systemd 按 StartLimitBurst 退避重启；运行中路径消失
+			// 由 Source 自己等待，不会走到这里。
+			p.log.Warn("source is gone at startup", "stream", stream)
+			return fmt.Errorf("pipeline: source is gone: %w", err)
 
 		default:
 			return fmt.Errorf("pipeline: resume %s: %w", stream, err)
@@ -90,6 +140,9 @@ func (p *Pipeline) Run(ctx context.Context) error {
 		}
 
 		data, next, err := p.src.Next(ctx)
+		if err == nil && len(data) > 0 {
+			p.addBytes(len(data))
+		}
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
@@ -97,16 +150,18 @@ func (p *Pipeline) Run(ctx context.Context) error {
 
 			switch {
 			case errors.Is(err, source.ErrReset), errors.Is(err, source.ErrTruncated):
-				// 运行中发生轮转/截断。注意：logfile 只在旧句柄读到 EOF
-				// 之后才做这个判定，所以旧文件已经排空，不会丢数据。
-				// （但它仍可能被写入方继续写入——那种"排空旧 inode"的
-				// 场景是 v1 的缺口，见 README「当前状态」。）
+				// 运行中发生轮转/截断。Source 已经确保旧 fd 被读到
+				// 连续 drainPolls 次没有新字节，才返回这个错误。
 				p.log.Warn("source rotated or truncated mid-stream; starting a new epoch",
 					"stream", stream, "epoch", epoch, "reason", err)
 				if rerr := p.st.Reset(ctx, stream, err.Error()); rerr != nil {
 					return fmt.Errorf("pipeline: reset state: %w", rerr)
 				}
-				if rerr := p.src.Resume(""); rerr != nil {
+				p.addEpochBump()
+				if rerr := p.resumeWithWait(ctx, ""); rerr != nil {
+					if ctx.Err() != nil {
+						return nil
+					}
 					return fmt.Errorf("pipeline: resume after rotation: %w", rerr)
 				}
 				pos, _ = p.st.Position(stream)
@@ -118,8 +173,8 @@ func (p *Pipeline) Run(ctx context.Context) error {
 				continue
 
 			case errors.Is(err, source.ErrSourceGone):
-				p.log.Warn("source is gone", "stream", stream)
-				return nil
+				p.log.Warn("source is gone mid-stream", "stream", stream)
+				return fmt.Errorf("pipeline: source is gone: %w", err)
 
 			case errors.Is(err, source.ErrLineTooLong):
 				// 单条记录超过 max_line_bytes。故意停下来报清楚原因，
@@ -135,6 +190,7 @@ func (p *Pipeline) Run(ctx context.Context) error {
 		}
 
 		frames := fr.Feed(data)
+		p.addRecords(len(frames))
 		if len(frames) == 0 {
 			// 只拿到半条记录（结尾没有换行）。
 			//
@@ -154,6 +210,7 @@ func (p *Pipeline) Run(ctx context.Context) error {
 				Epoch:  epoch,
 				Offset: off,
 				Length: len(f.Data),
+				Width:  f.Width,
 				Data:   f.Data,
 				ReadAt: now,
 			})
@@ -164,6 +221,7 @@ func (p *Pipeline) Run(ctx context.Context) error {
 
 		// 【顺序不能变】先投递，成功了才推进位置（不变量 I1）。
 		if err := p.snk.Write(ctx, batch); err != nil {
+			p.addSendFailure()
 			return p.writeFailure(err)
 		}
 
@@ -177,6 +235,7 @@ func (p *Pipeline) Run(ctx context.Context) error {
 		}); err != nil {
 			return fmt.Errorf("pipeline: acknowledge %s: %w", stream, err)
 		}
+		p.markAck()
 
 		from = next
 		offset = off
@@ -198,10 +257,26 @@ func (p *Pipeline) Run(ctx context.Context) error {
 // 这会让该流阻塞，但不会丢数据（I1 未被违反）——宁可停住，不可丢。
 func (p *Pipeline) writeFailure(err error) error {
 	failure, hint := sink.Classify(err)
+	return &SinkWriteError{Failure: failure, Hint: hint, Err: err}
+}
 
-	if failure == sink.Permanent {
-		return fmt.Errorf("pipeline: permanent sink failure (DLQ not implemented yet): %w", err)
+// resumeWithWait 在轮转后的短暂窗口里等待目标路径重新出现。
+//
+// 只在“刚刚确认过轮转/位置失效”之后调用。启动时源不存在不应该无限等：
+// 那种情况由 main 退出码 3 交给 systemd 退避重启。
+func (p *Pipeline) resumeWithWait(ctx context.Context, cursor source.Cursor) error {
+	for {
+		err := p.src.Resume(cursor)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, source.ErrSourceGone) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(p.resumeRetryInterval):
+		}
 	}
-	return fmt.Errorf("pipeline: sink write failed (failure=%s hint=%s): %w",
-		failure, hint, err)
 }

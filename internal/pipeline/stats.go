@@ -1,0 +1,111 @@
+package pipeline
+
+import (
+	"context"
+	"time"
+)
+
+// Stats 是 v0.1.1 要求的最小自监控快照（FR-9 的第一行）。
+//
+// 指标不是“等有了 metrics endpoint 再做”：没有 lag_bytes 和
+// last_ack_at，运维只能看到进程活着，看不到它是不是已经停采了。
+type Stats struct {
+	BytesRead    uint64
+	RecordsRead  uint64
+	LagBytes     int64
+	EpochBumps   uint64
+	SendFailures uint64
+	LastAckAt    time.Time
+}
+
+// lagReporter 是 Source 可选实现的能力：报告“已写入但尚未读取”的字节数。
+//
+// 做成可选接口而不是塞进 source.Source，是因为 journald / WAL 这类
+// 未来源的 lag 语义不同，不能强迫所有源实现一个假的数字。
+type lagReporter interface {
+	LagBytes() (int64, bool)
+}
+
+// Snapshot 返回当前计数器的副本。可由 SIGUSR1 或测试随时调用。
+func (p *Pipeline) Snapshot() Stats {
+	p.mu.Lock()
+	st := p.stats
+	p.mu.Unlock()
+
+	if lr, ok := p.src.(lagReporter); ok {
+		if lag, ok := lr.LagBytes(); ok {
+			st.LagBytes = lag
+		}
+	}
+	return st
+}
+
+// LogStats 输出一行结构化心跳/快照。
+//
+// trigger 取 "timer" 或 "sigusr1"；两者字段完全一致，便于日志检索。
+func (p *Pipeline) LogStats(trigger string) {
+	st := p.Snapshot()
+
+	lastAck := "never"
+	if !st.LastAckAt.IsZero() {
+		lastAck = st.LastAckAt.Format(time.RFC3339)
+	}
+
+	p.log.Info("heartbeat",
+		"trigger", trigger,
+		"bytes_read", st.BytesRead,
+		"records_read", st.RecordsRead,
+		"lag_bytes", st.LagBytes,
+		"epoch_bumps", st.EpochBumps,
+		"send_failures", st.SendFailures,
+		"last_ack_at", lastAck,
+	)
+}
+
+func (p *Pipeline) heartbeatLoop(ctx context.Context) {
+	interval := p.heartbeatInterval
+	if interval <= 0 {
+		interval = time.Minute
+	}
+	t := time.NewTicker(interval)
+	defer t.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			p.LogStats("timer")
+		}
+	}
+}
+
+func (p *Pipeline) addBytes(n int) {
+	p.mu.Lock()
+	p.stats.BytesRead += uint64(n)
+	p.mu.Unlock()
+}
+
+func (p *Pipeline) addRecords(n int) {
+	p.mu.Lock()
+	p.stats.RecordsRead += uint64(n)
+	p.mu.Unlock()
+}
+
+func (p *Pipeline) addEpochBump() {
+	p.mu.Lock()
+	p.stats.EpochBumps++
+	p.mu.Unlock()
+}
+
+func (p *Pipeline) addSendFailure() {
+	p.mu.Lock()
+	p.stats.SendFailures++
+	p.mu.Unlock()
+}
+
+func (p *Pipeline) markAck() {
+	p.mu.Lock()
+	p.stats.LastAckAt = time.Now().UTC()
+	p.mu.Unlock()
+}

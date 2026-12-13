@@ -10,8 +10,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
-	"time"
 )
 
 // ErrInvalid 表示配置校验失败。调用方可用 errors.Is 判断。
@@ -30,9 +30,8 @@ type Config struct {
 	// StateDir 存放 instance_id / state.log。权限应为 0700。
 	StateDir string `json:"state_dir"`
 
-	// MaxLineBytes 是单条记录的上限，超过则需要截断策略。
-	//
-	// TODO(v1)：当前实现尚未执行这个上限（见 internal/frame 的说明）。
+	// MaxLineBytes 是单条记录的上限。logfile 源在窗口翻倍到该上限
+	// 仍找不到换行符时返回 ErrLineTooLong（宁可停住，不可静默截断）。
 	MaxLineBytes int `json:"max_line_bytes"`
 
 	// Sources 是本机要采集的日志路径（v0 只支持 1 个）。
@@ -40,49 +39,28 @@ type Config struct {
 
 	// Sink 是日志的去处。
 	Sink SinkConfig `json:"sink"`
-
-	// Batch 控制攒批参数。
-	Batch BatchConfig `json:"batch"`
 }
 
 // SourceConfig 描述一个日志源。
+//
+// v0.1.1 暂不支持 sources[].tags：该字段已从配置结构中移除，
+// 避免"配置了却被静默忽略"。标签能力等真正进入载荷时再加回。
 type SourceConfig struct {
 	// Path 是日志文件路径。v0 只支持单个具体文件；
 	// v1 起支持 glob（/var/log/app/*.log）。
 	Path string `json:"path"`
-
-	// Tags 是随每条记录上报的自定义键值对。
-	//
-	// 注意：标签【不进】幂等键。改标签重发时以同一键覆盖，
-	// 而不是追加成两条记录。
-	Tags map[string]string `json:"tags"`
 }
 
 // SinkConfig 描述下游。
 type SinkConfig struct {
-	// Type 取值：stdout | file | recorder。
+	// Type 必填，取值：stdout | file | recorder。
+	//
+	// 刻意不设默认值：stdout 不提供持久化保证，静默回落到 stdout
+	// 会让用户以为日志已经落盘。缺少该字段时启动直接报错。
 	Type string `json:"type"`
 
 	// Dir 是 file / recorder 的落盘目录。
 	Dir string `json:"dir"`
-}
-
-// BatchConfig 控制攒批。
-type BatchConfig struct {
-	// MaxRecords 是一批最多的记录条数。
-	MaxRecords int `json:"max_records"`
-
-	// MaxBytes 是一批最多的字节数。
-	MaxBytes int `json:"max_bytes"`
-
-	// MaxDelayMS 是最长等待时间：到点即使没攒满也要发。
-	// 它直接决定了端到端延迟的下限。
-	MaxDelayMS int `json:"max_delay_ms"`
-}
-
-// MaxDelay 返回最长等待时间。
-func (b BatchConfig) MaxDelay() time.Duration {
-	return time.Duration(b.MaxDelayMS) * time.Millisecond
 }
 
 // Default 返回一份可用的默认配置。
@@ -92,21 +70,14 @@ func Default() *Config {
 	return &Config{
 		StateDir:     "./state",
 		MaxLineBytes: 1 << 20, // 1 MiB
-		Sink: SinkConfig{
-			Type: "stdout",
-		},
-		Batch: BatchConfig{
-			MaxRecords: 1000,
-			MaxBytes:   4 << 20, // 4 MiB
-			MaxDelayMS: 200,
-		},
 	}
 }
 
 // Load 读取并校验配置文件。
 //
 // 缺失的字段沿用 Default() 的值，而不是变成零值——这样配置文件
-// 可以只写它关心的字段。
+// 可以只写它关心的字段。例外是 sink.type：v0.1.1 起必须显式填写，
+// 不能让“忘了配”静默变成不持久化的 stdout。
 func Load(path string) (*Config, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -123,7 +94,19 @@ func Load(path string) (*Config, error) {
 	b = bytes.TrimPrefix(b, []byte{0xEF, 0xBB, 0xBF})
 
 	cfg := Default()
-	if err := json.Unmarshal(b, cfg); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(b))
+	// 删除 batch.* / sources[].tags 之后，旧配置里的这些字段必须显式
+	// 报错，而不是被 encoding/json 静默忽略——静默忽略配置是运维事故
+	// 的常见来源。
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(cfg); err != nil {
+		return nil, fmt.Errorf("%w: %s: %v", ErrInvalid, path, err)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		if err == nil {
+			err = errors.New("unexpected trailing JSON value")
+		}
 		return nil, fmt.Errorf("%w: %s: %v", ErrInvalid, path, err)
 	}
 	if err := cfg.Validate(); err != nil {
@@ -156,6 +139,9 @@ func (c *Config) Validate() error {
 		}
 	}
 
+	if c.Sink.Type == "" {
+		return fmt.Errorf("%w: sink.type is required (stdout|file|recorder); stdout is not persistent", ErrInvalid)
+	}
 	switch c.Sink.Type {
 	case "stdout":
 	case "file", "recorder":
@@ -168,9 +154,6 @@ func (c *Config) Validate() error {
 
 	if c.MaxLineBytes <= 0 {
 		return fmt.Errorf("%w: max_line_bytes must be > 0", ErrInvalid)
-	}
-	if c.Batch.MaxRecords <= 0 || c.Batch.MaxBytes <= 0 || c.Batch.MaxDelayMS <= 0 {
-		return fmt.Errorf("%w: batch.max_records/max_bytes/max_delay_ms must all be > 0", ErrInvalid)
 	}
 
 	return nil

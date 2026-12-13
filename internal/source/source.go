@@ -22,15 +22,18 @@ import (
 type Cursor string
 
 var (
-	// ErrSourceGone 表示源已经不存在（文件被删除、pod 被回收）。
-	// 上层应标记该流为消失并计数告警，但不能阻塞其他流。
+	// ErrSourceGone 表示“启动时源就不存在”。
+	//
+	// v0.1.1 起，运行中路径消失由 logfile 自己保留旧 fd 并等待路径重现，
+	// 不再返回这个错误。上层看到它时按退出码 3 交给 systemd 退避重启。
 	ErrSourceGone = errors.New("source: gone")
 
 	// ErrTruncated 表示源变短了（典型的 copytruncate 轮转）。
 	// 上层应 epoch++ 并从 0 重读。
 	ErrTruncated = errors.New("source: truncated")
 
-	// ErrReset 表示位置语义失效（inode 被复用、文件头指纹不匹配）。
+	// ErrReset 表示位置语义失效（inode 被复用、文件头指纹不匹配、
+	// rename 轮转且旧 fd 已排空、同 inode 就地改写）。
 	// 上层应 epoch++ 并从 0 重读。
 	ErrReset = errors.New("source: position reset")
 

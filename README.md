@@ -12,8 +12,6 @@ Linux 单机日志采集 agent。从**可重放的本地源**读日志，切分�
 | [docs/architecture.md](docs/architecture.md) | **怎么做到的**，以及**为什么这么选**       |
 | [CHANGELOG.md](CHANGELOG.md)                 | 每个版本**变了什么**                 |
 
-
-
 ---
 
 ## 术语
@@ -31,50 +29,7 @@ Linux 单机日志采集 agent。从**可重放的本地源**读日志，切分�
 | **死信队列**（DLQ）     | 永久失败的记录的去处，防止一条毒记录堵死整条流                         |
 | **lag**           | 源端已经产生、但还没被 sink 确认的数据量（字节或秒）                   |
 
----
 
-## 当前状态与里程碑
-
-**v0 骨架已经能跑通的**：
-
-- 读单个日志文件（轮询，无 inotify）
-- 按行切分，半条记录不产出
-- 位置持久化（append-only + CRC + 撕裂尾部丢弃）
-- 崩溃后续读，`epoch` 处理截断 / inode 复用
-- 三个 sink：`stdout`、`recorder`（不去重，测试用）、`file`（一条一文件，精确幂等）
-- 优雅退出（`SIGTERM`，5 秒上限）
-- 核心不变量的单元测试
-
-| 能力                     | v0  | v1    | v2  | v3  | v4  |
-| ---------------------- |:---:|:-----:|:---:|:---:|:---:|
-| 源：日志文件（轮询）             | ✅   | ✅     | ✅   | ✅   | ✅   |
-| 源：日志文件（inotify + 完整轮转） |     | ✅     | ✅   | ✅   | ✅   |
-| 源：容器 CRI 日志            |     |       | ✅   | ✅   | ✅   |
-| 源：journald             |     |       |     | ✅   | ✅   |
-| 源：网络 push              |     |       |     |     | ✅   |
-| 记录切分：行                 | ✅   | ✅     | ✅   | ✅   | ✅   |
-| 记录切分：多行 + 静默超时         |     | ✅     | ✅   | ✅   | ✅   |
-| 断点续读（状态持久化）            | ✅   | ✅     | ✅   | ✅   | ✅   |
-| WAL                    |     | ⚠️ 按需 | ✅   | ✅   | ✅   |
-| 死信队列                   |     | ✅     | ✅   | ✅   | ✅   |
-| sink：stdout            | ✅   | ✅     | ✅   | ✅   | ✅   |
-| sink：recorder（测试用）     | ✅   | ✅     | ✅   | ✅   | ✅   |
-| sink：本地文件（精确幂等）        | ✅   | ✅     | ✅   | ✅   | ✅   |
-| sink：HTTP 通用           |     | ✅     | ✅   | ✅   | ✅   |
-| sink：ES / S3           |     |       | ✅   | ✅   | ✅   |
-| sink：Kafka（声明 None）    |     |       |     | ✅   | ✅   |
-| 发布：systemd unit + 打包   |     | ✅     | ✅   | ✅   | ✅   |
-| 自监控指标                  | 部分  | ✅     | ✅   | ✅   | ✅   |
-
-**v0 缺口的后果，按严重程度排序**（对应 [requirements](docs/requirements.md) 的条目）：
-
-- **没有死信队列**（FR-7）：一条被 sink 永久拒绝的记录会堵死整条流。最该先补。
-- **轮转只做检测，没做「排空旧 inode」**（FR-3）：rename 之后写入方可能还持有旧文件。
-- **多行记录不支持**（FR-4）：栈追踪会被拆成多条。
-- **只有轮询，没有 inotify**（FR-2）：延迟上限等于轮询间隔。
-
-超长行（> `max_line_bytes`）当前会**报错停下**并指明原因，而不是静默截断——
-因为截断会产出内容错误的记录且事后极难发现。
 
 ---
 
@@ -106,6 +61,9 @@ make build && python3 tools/chaos/run.py --binary ./bin/logagent
 }
 ```
 
+`sink.type` 是必填项。`stdout` 不提供持久化保证，适合调试或交给 journald；
+要求 agent 侧确认落盘的场景请显式选 `file` / `recorder`。
+
 ---
 
 ## 目录结构
@@ -123,6 +81,7 @@ internal/
     recorder/          诚实记录器（不去重，测试用）
     file/              本地文件（一条一文件，精确幂等）
   state/               唯一有权推进进度的 Tracker + append-only Store
+  durable/             目录 fsync 等持久化小工具
   pipeline/            编排：read → frame → write → ack
   version/             版本常量
 docs/                  需求文档 + 架构文档
@@ -152,15 +111,3 @@ tools/chaos/           混沌测试工装（Python）
 开发可以在 Windows / macOS 上做：平台相关代码被隔离在
 `internal/source/logfile/stat_linux.go`，并带 `!linux` 降级实现。
 混沌测试需要 Linux（用到 `SIGKILL` 与 POSIX 文件语义），建议用 WSL 或容器。
-
----
-
-## 阅读顺序
-
-1. [术语](#术语) —— 先建立共同词汇
-2. [requirements.md#12-边界](docs/requirements.md#12-边界) —— 为什么"恰好一次"做不到
-3. [architecture.md#2-核心不变量](docs/architecture.md#2-核心不变量) —— 六条宪法
-4. [architecture.md#4-两个水位](docs/architecture.md#4-两个水位) —— 设计的枢纽
-5. `internal/state/state.go` —— 唯一能推进进度的 API
-6. `internal/pipeline/pipeline.go` —— 那五行顺序
-7. `tools/chaos/check.py` —— "不丢不重"到底怎么判定

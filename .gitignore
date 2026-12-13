@@ -14,8 +14,14 @@ __pycache__/
 /.gocache/
 /.gopath/
 
+# 本机测试用 Go 工具链（不随仓库分发）
+/.toolchain/
+
 # 本地端到端测试产物
 /.tmp-e2e/
+
+# 不公开的构想与草稿（进度表、计划书、临时笔记）
+/idea/
 
 # 编辑器
 .vscode/

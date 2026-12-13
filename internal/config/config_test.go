@@ -16,7 +16,7 @@ func writeTemp(t *testing.T, content []byte) string {
 	return p
 }
 
-const minimal = `{"instance_id":"web-01","state_dir":"/var/lib/logagent","sources":[{"path":"/var/log/app.log"}]}`
+const minimal = `{"instance_id":"web-01","state_dir":"/var/lib/logagent","sources":[{"path":"/var/log/app.log"}],"sink":{"type":"stdout"}}`
 
 // TestLoadToleratesUTF8BOM 是 Windows 开发机上很实际的一个问题：
 // 记事本、PowerShell 的 Set-Content、以及不少编辑器保存 JSON 时会写入 BOM，
@@ -35,6 +35,8 @@ func TestLoadToleratesUTF8BOM(t *testing.T) {
 
 // TestLoadAppliesDefaults 验证"只写关心的字段"这种用法能成立：
 // 缺失的字段应沿用 Default()，而不是变成零值。
+//
+// sink.type 是例外：它必须显式填写（见 TestLoadRequiresSinkType）。
 func TestLoadAppliesDefaults(t *testing.T) {
 	cfg, err := Load(writeTemp(t, []byte(minimal)))
 	if err != nil {
@@ -44,11 +46,31 @@ func TestLoadAppliesDefaults(t *testing.T) {
 	if cfg.MaxLineBytes != Default().MaxLineBytes {
 		t.Fatalf("max_line_bytes 未取默认值：%d", cfg.MaxLineBytes)
 	}
-	if cfg.Batch.MaxRecords != Default().Batch.MaxRecords {
-		t.Fatalf("batch.max_records 未取默认值：%d", cfg.Batch.MaxRecords)
-	}
 	if cfg.Sink.Type != "stdout" {
-		t.Fatalf("sink.type 默认值应为 stdout，实际 %q", cfg.Sink.Type)
+		t.Fatalf("sink.type = %q，期望 stdout", cfg.Sink.Type)
+	}
+}
+
+// TestLoadRequiresSinkType 锁定 v0.1.1 的行为：缺 sink.type 不再默认 stdout。
+func TestLoadRequiresSinkType(t *testing.T) {
+	const noSink = `{"instance_id":"web-01","state_dir":"/var/lib/logagent","sources":[{"path":"/var/log/app.log"}]}`
+	_, err := Load(writeTemp(t, []byte(noSink)))
+	if !errors.Is(err, ErrInvalid) {
+		t.Fatalf("缺 sink.type 应返回 ErrInvalid，实际 %v", err)
+	}
+}
+
+// TestLoadRejectsRemovedFields 确保 batch.* 和 sources[].tags 不是
+// "配了但静默忽略"，而是明确报错。
+func TestLoadRejectsRemovedFields(t *testing.T) {
+	cases := []string{
+		`{"instance_id":"web-01","state_dir":"/tmp/s","sources":[{"path":"/a.log"}],"sink":{"type":"stdout"},"batch":{"max_records":1}}`,
+		`{"instance_id":"web-01","state_dir":"/tmp/s","sources":[{"path":"/a.log","tags":{"env":"prod"}}],"sink":{"type":"stdout"}}`,
+	}
+	for _, c := range cases {
+		if _, err := Load(writeTemp(t, []byte(c))); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("已删除的字段应报 ErrInvalid，配置=%s err=%v", c, err)
+		}
 	}
 }
 
@@ -76,6 +98,7 @@ func TestValidateRequiresSourcePath(t *testing.T) {
 	c.InstanceID = "a"
 	c.StateDir = "/tmp/s"
 	c.Sources = []SourceConfig{{Path: ""}}
+	c.Sink = SinkConfig{Type: "stdout"}
 
 	if err := c.Validate(); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("期望 ErrInvalid，实际 %v", err)
@@ -100,6 +123,7 @@ func TestValidateFillsInstanceID(t *testing.T) {
 	c := Default()
 	c.StateDir = "/tmp/s"
 	c.Sources = []SourceConfig{{Path: "/a.log"}}
+	c.Sink = SinkConfig{Type: "stdout"}
 
 	if err := c.Validate(); err != nil {
 		t.Fatalf("Validate: %v", err)

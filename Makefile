@@ -5,7 +5,7 @@
 
 BINARY  := logagent
 BIN_DIR := bin
-VERSION ?= 0.1.0-dev
+VERSION ?= 0.1.1
 LDFLAGS := -s -w -X logagent/internal/version.Version=$(VERSION)
 
 .PHONY: all build cross test test-race vet fmt fmt-check docs chaos check clean
@@ -38,11 +38,11 @@ vet:
 	go vet ./...
 
 fmt:
-	gofmt -w .
+	gofmt -w cmd internal
 
 ## 只检查不修改（CI 用这个；本地想自动改就用 make fmt）
 fmt-check:
-	@out="$$(gofmt -l .)"; \
+	@out="$$(gofmt -l cmd internal)"; \
 	if [ -n "$$out" ]; then \
 		echo "以下文件未格式化，请执行 make fmt："; echo "$$out"; exit 1; \
 	fi

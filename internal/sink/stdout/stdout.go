@@ -1,6 +1,10 @@
 // Package stdout 把记录以 JSON Lines 写到任意 io.Writer（通常是 os.Stdout）。
 //
 // 典型用法是交给 systemd/journald 或容器 runtime 收走，实现零配置可用。
+//
+// 【不持久化】stdout 自身不做 fsync，也不保证下游一定收走。它适合调试
+// 和“由 journald 负责落盘”的部署；要求 agent 侧确认持久化的场景必须用
+// file / recorder。sink.type 因此是必填项，不再默认 stdout。
 package stdout
 
 import (

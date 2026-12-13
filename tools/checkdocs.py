@@ -44,7 +44,10 @@ def main(argv: list[str]) -> int:
 
     md_files = sorted(
         p for p in root.rglob("*.md")
-        if ".git" not in p.parts and "node_modules" not in p.parts
+        # idea/ 是本地未公开的构想与草稿（已进 .gitignore），
+        # 不应作为发布文档的门禁输入。
+        if ".git" not in p.parts and ".toolchain" not in p.parts
+        and "node_modules" not in p.parts and "idea" not in p.parts
     )
     if not md_files:
         print(f"未找到 Markdown 文件：{root}")

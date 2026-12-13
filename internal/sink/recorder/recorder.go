@@ -19,8 +19,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sync"
 
+	"logagent/internal/durable"
 	"logagent/internal/record"
 	"logagent/internal/sink"
 )
@@ -32,10 +34,22 @@ type Sink struct {
 }
 
 // New 打开（或创建）记录文件。用 O_APPEND，因此重启后可以接着写。
+//
+// 创建文件后 fsync 父目录：Write 里的 fsync 只保证文件数据落盘，
+// 不保证“这个文件出现在目录里”。缺少这一步时，掉电后可能出现
+// 记录已经 ack、recorder 文件却不存在的情况。
 func New(path string) (*Sink, error) {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("recorder: mkdir %s: %w", dir, err)
+	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("recorder: open %s: %w", path, err)
+	}
+	if err := durable.SyncDir(dir); err != nil {
+		_ = f.Close()
+		return nil, err
 	}
 	return &Sink{f: f}, nil
 }

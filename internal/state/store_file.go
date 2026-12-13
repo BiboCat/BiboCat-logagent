@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"logagent/internal/durable"
 	"logagent/internal/record"
 	"logagent/internal/source"
 	"logagent/internal/version"
@@ -61,9 +62,26 @@ type FileStore struct {
 }
 
 // OpenFileStore 打开（或创建）目录下的 state.log。
+//
+// 新建目录时 fsync 父目录与目录本身：目录项不落盘的话，掉电后
+// state.log 可能整体消失，恢复时会从 0 重读（重复，但不丢）。
 func OpenFileStore(dir string) (*FileStore, error) {
+	created := false
+	if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
+		created = true
+	} else if err != nil {
+		return nil, fmt.Errorf("state: stat dir %s: %w", dir, err)
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("state: mkdir %s: %w", dir, err)
+	}
+	if created {
+		if err := durable.SyncParent(dir); err != nil {
+			return nil, err
+		}
+		if err := durable.SyncDir(dir); err != nil {
+			return nil, err
+		}
 	}
 	return &FileStore{path: filepath.Join(dir, "state.log")}, nil
 }
@@ -77,7 +95,8 @@ func OpenFileStore(dir string) (*FileStore, error) {
 func (s *FileStore) Load() (map[record.StreamID]Position, error) {
 	out := make(map[record.StreamID]Position)
 
-	f, err := os.Open(s.path)
+	// 用 O_RDWR 打开：截断撕裂尾部之后还要 fsync 同一个句柄。
+	f, err := os.OpenFile(s.path, os.O_RDWR, 0)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return out, nil
@@ -113,9 +132,14 @@ func (s *FileStore) Load() (map[record.StreamID]Position, error) {
 	}
 
 	// 截掉脏尾部，避免它每次启动都被重新扫描，也避免下次 append 接在垃圾后面。
+	// 截断后必须 fsync：否则掉电可能让脏尾部复活，下次启动又回退一次
+	//（最坏是重复，不会丢，但没有必要）。
 	if fi, statErr := f.Stat(); statErr == nil && fi.Size() > goodLen {
-		if err := os.Truncate(s.path, goodLen); err != nil {
+		if err := f.Truncate(goodLen); err != nil {
 			return nil, fmt.Errorf("state: truncate torn tail: %w", err)
+		}
+		if err := f.Sync(); err != nil {
+			return nil, fmt.Errorf("state: fsync truncated state: %w", err)
 		}
 	}
 
@@ -165,9 +189,22 @@ func (s *FileStore) Append(p Position) error {
 	defer s.mu.Unlock()
 
 	if s.f == nil {
+		created := false
+		if _, err := os.Stat(s.path); errors.Is(err, os.ErrNotExist) {
+			created = true
+		} else if err != nil {
+			return fmt.Errorf("state: stat %s: %w", s.path, err)
+		}
 		f, err := os.OpenFile(s.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 		if err != nil {
 			return fmt.Errorf("state: open for append: %w", err)
+		}
+		if created {
+			// state.log 是新建的：让父目录先记住它，再接受任何 ack。
+			if err := durable.SyncDir(filepath.Dir(s.path)); err != nil {
+				_ = f.Close()
+				return err
+			}
 		}
 		s.f = f
 	}

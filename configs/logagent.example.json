@@ -5,22 +5,12 @@
 
   "sources": [
     {
-      "path": "/var/log/app/app.log",
-      "tags": {
-        "env": "prod",
-        "service": "app"
-      }
+      "path": "/var/log/app/app.log"
     }
   ],
 
   "sink": {
     "type": "stdout",
     "dir": ""
-  },
-
-  "batch": {
-    "max_records": 1000,
-    "max_bytes": 4194304,
-    "max_delay_ms": 200
   }
 }

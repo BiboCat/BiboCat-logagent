@@ -23,6 +23,7 @@ import (
 	sinkfile "logagent/internal/sink/file"
 	"logagent/internal/sink/recorder"
 	"logagent/internal/sink/stdout"
+	"logagent/internal/source"
 	"logagent/internal/source/logfile"
 	"logagent/internal/state"
 	"logagent/internal/version"
@@ -34,8 +35,39 @@ const shutdownTimeout = 5 * time.Second
 func main() {
 	if err := run(); err != nil {
 		slog.Error("exiting with error", "err", err)
-		os.Exit(1)
+		os.Exit(exitCode(err))
 	}
+}
+
+// exitCode 把错误映射成可被 systemd 消费的语义化退出码。
+//
+//	0 正常退出（含 SIGTERM）
+//	1 永久错误（配置、超长行、sink 永久拒绝、状态损坏等）
+//	2 暂时错误（sink 可重试/要求退避），交给 systemd 重启
+//	3 启动时源不存在，交给 systemd 按 StartLimitBurst 退避
+//
+// 运行中路径消失不会退出：Source 会保留旧 fd 并等待路径重现。
+func exitCode(err error) int {
+	if err == nil {
+		return 0
+	}
+	if errors.Is(err, context.Canceled) {
+		return 0
+	}
+	if errors.Is(err, source.ErrSourceGone) {
+		return 3
+	}
+	if errors.Is(err, source.ErrLineTooLong) {
+		return 1
+	}
+	var swe *pipeline.SinkWriteError
+	if errors.As(err, &swe) {
+		if swe.Failure == sink.Permanent {
+			return 1
+		}
+		return 2
+	}
+	return 1
 }
 
 func run() error {
@@ -121,6 +153,22 @@ func run() error {
 	)
 
 	p := pipeline.New(src, sk, tracker, logger)
+
+	// SIGUSR1：输出一行与心跳同格式的即时快照，便于不重启排查。
+	snapshotCh := make(chan os.Signal, 1)
+	notifySnapshot(snapshotCh)
+	defer signal.Stop(snapshotCh)
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-snapshotCh:
+				p.LogStats("sigusr1")
+			}
+		}
+	}()
+
 	runErr := p.Run(ctx)
 
 	// 有界时间内关闭 sink（AC-12）。用独立的 context，

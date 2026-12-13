@@ -130,8 +130,11 @@ type Sink interface {
 	// Name 用于日志和指标。
 	Name() string
 
-	// Idempotency 声明去重强度。核心据此调整重试策略，并决定
-	// 对外承诺是"不重"还是"至少一次"。
+	// Idempotency 声明去重强度。
+	//
+	// v0.1.1 现状：只用于启动日志与文档承诺，核心尚未据此调整
+	// 重试策略（进程内重试/DLQ 要等 v1）。因此把它当“声明”，
+	// 不要当“已经生效的去重保证”。
 	Idempotency() Idempotency
 
 	// Write 交付一批记录。

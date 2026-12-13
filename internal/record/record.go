@@ -38,10 +38,23 @@ type Record struct {
 	// Offset 是这条记录在源中的起始字节偏移（相对于该 epoch 的起点）。
 	Offset uint64 `json:"offset"`
 
-	// Length 是这条记录的字节长度。Offset+Length 就是这条记录之后的读取位置。
+	// Length 是 Data 的字节数，【不含】行分隔符。
+	//
+	// 注意：Length 不是读取位置的推进量。CRLF 行的分隔符是 2 字节，
+	// 用 Length 推进会少 1 字节；推进量必须用 Width。
 	Length int `json:"length"`
 
+	// Width 是这条记录在源中占用的原始字节数，【含】行分隔符。
+	//
+	// 它同时是字节偏移的推进量：记录区间是 [Offset, Offset+Width)。
+	// 载荷里带 Width 之后，消费方才能区分 LF（1 字节分隔符）与
+	// CRLF（2 字节分隔符），从而逐字节还原源文件。
+	Width int `json:"width"`
+
 	// Data 是记录内容，不含行分隔符。
+	//
+	// v0.1.1 起允许包含非法 UTF-8 字节：落盘时由 sink.WireRecord
+	// 用 data_b64 保留原始字节，绝不再静默替换成 U+FFFD。
 	Data []byte `json:"data"`
 
 	// ReadAt 是 agent 读到它的时刻，不是日志行里的业务时间。
@@ -74,8 +87,15 @@ func (r Record) Key() Key {
 }
 
 // End 返回这条记录之后的读取位置（即记录区间 [Offset, End)）。
+//
+// 优先用 Width：它包含 CRLF 的两个分隔字节。Width 为 0 时回退到
+// Length，兼容手工构造的历史记录（正常 Framer 产出的记录 Width > 0）。
 func (r Record) End() uint64 {
-	return r.Offset + uint64(r.Length)
+	width := r.Width
+	if width == 0 {
+		width = r.Length
+	}
+	return r.Offset + uint64(width)
 }
 
 // ID 返回 Key 的稳定字符串形式，供需要"按 id 写入"的 sink 使用

@@ -37,11 +37,10 @@ def write_config(workdir: pathlib.Path, log_path: pathlib.Path,
         "instance_id": "chaos-test",
         "state_dir": str(state_dir),
         "max_line_bytes": 1048576,
-        "sources": [{"path": str(log_path), "tags": {"env": "chaos"}}],
+        "sources": [{"path": str(log_path)}],
         # 用 recorder 而不是 file sink：recorder 不做去重，
         # 这样重复率是真实测量出来的，而不是被 sink 悄悄抹平。
         "sink": {"type": "recorder", "dir": str(sink_dir)},
-        "batch": {"max_records": 500, "max_bytes": 1048576, "max_delay_ms": 100},
     }
     path = workdir / "config.json"
     path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")

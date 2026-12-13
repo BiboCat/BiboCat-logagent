@@ -51,8 +51,18 @@ func TestKeyIDDistinguishesTuples(t *testing.T) {
 }
 
 func TestEnd(t *testing.T) {
+	// Width 为 0 时回退到 Length，兼容手工构造的记录。
 	r := Record{Offset: 100, Length: 20}
 	if got := r.End(); got != 120 {
 		t.Fatalf("End() = %d, 期望 120", got)
+	}
+}
+
+// TestEndUsesWidthForCRLF 锁定 v0.1.1 的字节记账：
+// "a\r\n" 的 Data 长度是 1，但它在源里占 3 字节。
+func TestEndUsesWidthForCRLF(t *testing.T) {
+	r := Record{Offset: 100, Length: 1, Width: 3, Data: []byte("a")}
+	if got := r.End(); got != 103 {
+		t.Fatalf("CRLF 记录的 End() = %d，期望 103（Offset+Width）", got)
 	}
 }
