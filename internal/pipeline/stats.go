@@ -5,7 +5,7 @@ import (
 	"time"
 )
 
-// Stats 是 v0.1.1 要求的最小自监控快照（FR-9 的第一行）。
+// Stats 是 v0.1.2 的最小自监控快照（FR-9 的第一行）。
 //
 // 指标不是“等有了 metrics endpoint 再做”：没有 lag_bytes 和
 // last_ack_at，运维只能看到进程活着，看不到它是不是已经停采了。
@@ -16,6 +16,12 @@ type Stats struct {
 	EpochBumps   uint64
 	SendFailures uint64
 	LastAckAt    time.Time
+
+	// SourceRotations / SourceGone 是源侧的累计计数（v0.1.2）。
+	// 没有直接写入 s.stats，而是通过可选接口从源读取：这两个值
+	// 发生在 Source 内部，Pipeline 不应该维护第二份真相。
+	SourceRotations uint64
+	SourceGone      uint64
 }
 
 // lagReporter 是 Source 可选实现的能力：报告“已写入但尚未读取”的字节数。
@@ -24,6 +30,11 @@ type Stats struct {
 // 未来源的 lag 语义不同，不能强迫所有源实现一个假的数字。
 type lagReporter interface {
 	LagBytes() (int64, bool)
+}
+
+// counterReporter 是 Source 可选实现的能力：报告轮转/路径消失计数。
+type counterReporter interface {
+	Counters() (rotations, gone uint64)
 }
 
 // Snapshot 返回当前计数器的副本。可由 SIGUSR1 或测试随时调用。
@@ -36,6 +47,9 @@ func (p *Pipeline) Snapshot() Stats {
 		if lag, ok := lr.LagBytes(); ok {
 			st.LagBytes = lag
 		}
+	}
+	if cr, ok := p.src.(counterReporter); ok {
+		st.SourceRotations, st.SourceGone = cr.Counters()
 	}
 	return st
 }
@@ -59,6 +73,8 @@ func (p *Pipeline) LogStats(trigger string) {
 		"epoch_bumps", st.EpochBumps,
 		"send_failures", st.SendFailures,
 		"last_ack_at", lastAck,
+		"source_rotations", st.SourceRotations,
+		"source_gone", st.SourceGone,
 	)
 }
 

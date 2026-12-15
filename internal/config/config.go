@@ -34,6 +34,14 @@ type Config struct {
 	// 仍找不到换行符时返回 ErrLineTooLong（宁可停住，不可静默截断）。
 	MaxLineBytes int `json:"max_line_bytes"`
 
+	// DrainWindowMS 是 rename 轮转后保留旧 fd 的静默窗口（毫秒）。
+	//
+	// 窗口内继续写旧 fd 的数据不会丢；窗口到期后切换并关闭旧 fd，
+	// 之后的写入超出 v0.1.2 的保证范围（需要多 fd 常驻才能覆盖）。
+	// 窗口按 poll_interval 向上取整为轮询次数（至少 1 次）。
+	// 0 表示使用默认值，负值非法。
+	DrainWindowMS int `json:"drain_window_ms"`
+
 	// Sources 是本机要采集的日志路径（v0 只支持 1 个）。
 	Sources []SourceConfig `json:"sources"`
 
@@ -68,8 +76,9 @@ type SinkConfig struct {
 // 这些数值是需求文档 §6 的"暂定目标"，应以标定探针的实测结果替换。
 func Default() *Config {
 	return &Config{
-		StateDir:     "./state",
-		MaxLineBytes: 1 << 20, // 1 MiB
+		StateDir:      "./state",
+		MaxLineBytes:  1 << 20, // 1 MiB
+		DrainWindowMS: 600,     // 与默认 poll interval 200ms × 3 次一致
 	}
 }
 
@@ -154,6 +163,9 @@ func (c *Config) Validate() error {
 
 	if c.MaxLineBytes <= 0 {
 		return fmt.Errorf("%w: max_line_bytes must be > 0", ErrInvalid)
+	}
+	if c.DrainWindowMS < 0 {
+		return fmt.Errorf("%w: drain_window_ms must be >= 0", ErrInvalid)
 	}
 
 	return nil

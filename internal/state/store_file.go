@@ -63,25 +63,11 @@ type FileStore struct {
 
 // OpenFileStore 打开（或创建）目录下的 state.log。
 //
-// 新建目录时 fsync 父目录与目录本身：目录项不落盘的话，掉电后
-// state.log 可能整体消失，恢复时会从 0 重读（重复，但不丢）。
+// 新建目录时逐级 fsync 目录链：目录项不落盘的话，掉电后 state.log
+// 可能整体消失，恢复时会从 0 重读（重复，但不丢）。
 func OpenFileStore(dir string) (*FileStore, error) {
-	created := false
-	if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
-		created = true
-	} else if err != nil {
-		return nil, fmt.Errorf("state: stat dir %s: %w", dir, err)
-	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, fmt.Errorf("state: mkdir %s: %w", dir, err)
-	}
-	if created {
-		if err := durable.SyncParent(dir); err != nil {
-			return nil, err
-		}
-		if err := durable.SyncDir(dir); err != nil {
-			return nil, err
-		}
+	if _, err := durable.EnsureDir(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("state: %w", err)
 	}
 	return &FileStore{path: filepath.Join(dir, "state.log")}, nil
 }

@@ -40,8 +40,10 @@ type Sink struct {
 // 记录已经 ack、recorder 文件却不存在的情况。
 func New(path string) (*Sink, error) {
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, fmt.Errorf("recorder: mkdir %s: %w", dir, err)
+	// 目录链上新建的每一级都要落盘：只 fsync 最终目录不保证中间目录
+	// 在掉电后仍然存在，文件也就跟着不可达。
+	if _, err := durable.EnsureDir(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("recorder: %w", err)
 	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {

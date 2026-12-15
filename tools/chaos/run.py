@@ -26,6 +26,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -65,6 +66,10 @@ def main() -> int:
     ap.add_argument("--count", type=int, default=20000, help="生成的日志条数 N")
     ap.add_argument("--rate", type=int, default=2000, help="每秒写入行数")
     ap.add_argument("--kills", type=int, default=8, help="随机 kill -9 次数")
+    ap.add_argument("--rotate-every", type=float, default=0.0,
+                    help="每 N 秒 rename 轮转一次（0 关闭）；配合 --rate/--count 控制持续时长")
+    ap.add_argument("--sigusr1-every", type=float, default=0.0,
+                    help="每 N 秒发送一次 SIGUSR1（0 关闭），用于信号风暴")
     ap.add_argument("--keep", action="store_true", help="保留临时目录以便排查")
     args = ap.parse_args()
 
@@ -96,6 +101,19 @@ def main() -> int:
     )
 
     agent = start_agent(binary, cfg, workdir / "agent.stderr")
+    agent_box = {"agent": agent}
+    disturb = None
+    if args.rotate_every > 0 or args.sigusr1_every > 0:
+        # 等 agent 打印 starting 再开始扰动：SIGUSR1 在 Go 进程完成初始化
+        # 之前到达会按默认动作终止进程（-race 构建启动更慢，尤其明显）。
+        if wait_for_start(agent, workdir / "agent.stderr"):
+            disturb = start_disturbance(
+                agent_box, log_path, args.rotate_every, args.sigusr1_every
+            )
+            print(f"扰动: rotate_every={args.rotate_every}s, "
+                  f"sigusr1_every={args.sigusr1_every}s")
+        else:
+            print("警告：agent 未在 5 秒内就绪，跳过扰动", file=sys.stderr)
 
     # 随机杀进程。注意：kill -9 是刻意选的——它不给 agent 任何
     # 清理机会，能真正考验"进度只在 sink 确认后推进"这条不变量。
@@ -111,8 +129,13 @@ def main() -> int:
         print(f"  第 {i + 1} 次 kill -9（已写入约 "
               f"{_line_count(log_path)} 行）")
         agent = start_agent(binary, cfg, workdir / "agent.stderr")
+        agent_box["agent"] = agent
 
     gen.wait()
+    if disturb is not None:
+        stop, thread = disturb
+        stop.set()
+        thread.join(timeout=2)
     if gen.returncode != 0:
         err = gen.stderr.read().decode(errors="replace") if gen.stderr else ""
         print(f"失败：生成器异常退出 {gen.returncode}\n{err}", file=sys.stderr)
@@ -149,12 +172,92 @@ def main() -> int:
          "--sink", str(sink_file), "--count", str(args.count)]
     )
 
+    # 信号/轮转场景还要求进程没有 panic、没有 race 报告。
+    stderr_text = ""
+    stderr_file = workdir / "agent.stderr"
+    if stderr_file.exists():
+        stderr_text = stderr_file.read_text(errors="replace")
+    markers = [m for m in ("panic:", "fatal error:", "WARNING: DATA RACE")
+               if m in stderr_text]
+    if markers:
+        print(f"失败：agent stderr 中出现 {markers}", file=sys.stderr)
+        print(stderr_text[-4000:], file=sys.stderr)
+        if rc == 0:
+            rc = 1
+
     if args.keep or rc != 0:
         print(f"\n排查用：工作目录保留在 {workdir}")
     else:
         shutil.rmtree(workdir, ignore_errors=True)
 
     return rc
+
+
+def wait_for_start(agent: subprocess.Popen, stderr_path: pathlib.Path,
+                   timeout: float = 5.0) -> bool:
+    """等 agent 完成初始化（stderr 出现 msg=starting）。"""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if agent.poll() is not None:
+            return False
+        try:
+            if stderr_path.exists() and "msg=starting" in stderr_path.read_text(
+                    errors="replace"):
+                return True
+        except OSError:
+            pass
+        time.sleep(0.02)
+    return False
+
+
+def start_disturbance(agent_box: dict, log_path: pathlib.Path,
+                      rotate_every: float, sigusr1_every: float):
+    """后台扰动：rename 轮转 + SIGUSR1 风暴。
+
+    返回 (stop_event, thread)。agent_box["agent"] 会在 kill -9 重启后更新。
+    """
+    stop = threading.Event()
+
+    def run() -> None:
+        rotates = 0
+        last_pid = None
+        next_rotate = time.monotonic() + rotate_every if rotate_every > 0 else float("inf")
+        next_sigusr1 = time.monotonic() + sigusr1_every if sigusr1_every > 0 else float("inf")
+        while not stop.is_set():
+            now = time.monotonic()
+            if now >= next_rotate:
+                archive = log_path.with_name(f"{log_path.name}.rot{rotates}")
+                rotates += 1
+                try:
+                    if log_path.exists():
+                        log_path.rename(archive)
+                        log_path.touch()
+                except OSError as exc:
+                    print(f"警告：轮转失败：{exc}", file=sys.stderr)
+                next_rotate = now + rotate_every
+            if now >= next_sigusr1:
+                agent = agent_box.get("agent")
+                if agent is not None and agent.poll() is None:
+                    if agent.pid != last_pid:
+                        # kill -9 重启后的新进程需要一点时间装好信号处理器。
+                        last_pid = agent.pid
+                        next_sigusr1 = now + 0.5
+                    else:
+                        try:
+                            agent.send_signal(signal.SIGUSR1)
+                        except ProcessLookupError:
+                            pass
+                        next_sigusr1 = now + sigusr1_every
+                else:
+                    next_sigusr1 = now + sigusr1_every
+
+            wake = min(next_rotate, next_sigusr1) - time.monotonic()
+            if wake > 0:
+                stop.wait(min(wake, 0.05))
+
+    thread = threading.Thread(target=run, name="chaos-disturb", daemon=True)
+    thread.start()
+    return stop, thread
 
 
 def _line_count(p: pathlib.Path) -> int:

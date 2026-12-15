@@ -564,3 +564,600 @@ func TestRenameDrainsWritesDuringGrace(t *testing.T) {
 		t.Fatal("等待 Next 超时")
 	}
 }
+
+func waitFor(t *testing.T, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatal("等待条件超时")
+}
+
+// TestMultiRotationPinsMiddleFile 是 plan 第 4 条的验收用例：
+// 在 drain 窗口内连续 rename A→B→C，A/B/C 三个文件的完整记录都要送达，
+// 中间的 B 绝不能被跳过。
+func TestMultiRotationPinsMiddleFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "app.log")
+	writeFile(t, path, "a1\na2\n")
+
+	s, err := New("inst", path, 5*time.Millisecond, 1024, 1<<20,
+		WithDrainWindow(100*time.Millisecond))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	if err := s.Resume(""); err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	data, _, err := s.Next(context.Background())
+	if err != nil || string(data) != "a1\na2\n" {
+		t.Fatalf("读 A 失败：data=%q err=%v", data, err)
+	}
+
+	// A→B：B 出现在 path 上。
+	if err := os.Rename(path, path+".1"); err != nil {
+		t.Fatalf("rename A: %v", err)
+	}
+	writeFile(t, path, "b1\n")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	type result struct {
+		data []byte
+		err  error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		d, _, e := s.Next(ctx)
+		ch <- result{d, e}
+	}()
+
+	// 等 B 被 pin 住，再在 A 还处于 drain 窗口时把 B 转成 C。
+	waitFor(t, func() bool {
+		r, _ := s.Counters()
+		return r >= 1
+	})
+	if err := os.Rename(path, path+".2"); err != nil {
+		t.Fatalf("rename B: %v", err)
+	}
+	writeFile(t, path, "c1\n")
+
+	var got result
+	select {
+	case got = <-ch:
+	case <-time.After(2 * time.Second):
+		t.Fatal("等待 A 排空超时")
+	}
+	if !errors.Is(got.err, source.ErrReset) {
+		t.Fatalf("A 排空后应返回 ErrReset，实际 data=%q err=%v", got.data, got.err)
+	}
+
+	// Resume("") 必须采用 pinned 的 B，而不是按当前 path 重开 C。
+	if err := s.Resume(""); err != nil {
+		t.Fatalf("Resume B: %v", err)
+	}
+	data, _, err = s.Next(context.Background())
+	if err != nil || string(data) != "b1\n" {
+		t.Fatalf("B 被跳过了：data=%q err=%v", data, err)
+	}
+
+	// B 排空后切到 C。
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel2()
+	if _, _, err := s.Next(ctx2); !errors.Is(err, source.ErrReset) {
+		t.Fatalf("B 排空后应返回 ErrReset，实际 %v", err)
+	}
+	if err := s.Resume(""); err != nil {
+		t.Fatalf("Resume C: %v", err)
+	}
+	data, _, err = s.Next(context.Background())
+	if err != nil || string(data) != "c1\n" {
+		t.Fatalf("读 C 失败：data=%q err=%v", data, err)
+	}
+}
+
+// TestRenameDuringCheckStillDrainsOldFile 是 plan 第 5 条的验收用例：
+// 检查打开 fd 之后、身份比较之前 path 被 rename，检查仍然基于同一个
+// fd，不会把 rename 误判成就地改写；旧文件未读数据不丢。
+func TestRenameDuringCheckStillDrainsOldFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "app.log")
+	writeFile(t, path, "old\n")
+
+	s, err := New("inst", path, 5*time.Millisecond, 1024, 1<<20,
+		WithDrainWindow(20*time.Millisecond))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	fired := false
+	var hookErr error
+	s.testAfterSnapshot = func() {
+		if fired {
+			return
+		}
+		fired = true
+		if err := os.Rename(path, path+".1"); err != nil {
+			hookErr = err
+			return
+		}
+		if err := os.WriteFile(path, []byte("new\n"), 0o600); err != nil {
+			hookErr = err
+		}
+	}
+
+	if err := s.Resume(""); err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	data, _, err := s.Next(context.Background())
+	if err != nil {
+		t.Fatalf("Next: %v", err)
+	}
+	if string(data) != "old\n" {
+		t.Fatalf("应继续读旧 fd，得到 %q", data)
+	}
+	if hookErr != nil {
+		t.Fatalf("替身操作失败：%v", hookErr)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if _, _, err := s.Next(ctx); !errors.Is(err, source.ErrReset) {
+		t.Fatalf("旧 fd 排空后应 ErrReset，实际 %v", err)
+	}
+	if err := s.Resume(""); err != nil {
+		t.Fatalf("Resume new file: %v", err)
+	}
+	data, _, err = s.Next(context.Background())
+	if err != nil || string(data) != "new\n" {
+		t.Fatalf("切到新文件后读取失败：data=%q err=%v", data, err)
+	}
+}
+
+// TestReadConsistencyDiscardsBatchOnTruncate 是 plan 第 6 条的验收用例：
+// 读取结束、交给 sink 之前发生 copytruncate，坏批次必须在 ack 前丢弃，
+// 并且不能产出跨代或错误 offset 的记录。
+func TestReadConsistencyDiscardsBatchOnTruncate(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "app.log")
+	writeFile(t, path, "aaa\nbbb\n")
+
+	s, err := New("inst", path, 5*time.Millisecond, 1024, 1<<20)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	fired := false
+	var hookErr error
+	s.testAfterRead = func() {
+		if fired {
+			return
+		}
+		fired = true
+		if err := os.WriteFile(path, []byte("zz\n"), 0o600); err != nil {
+			hookErr = err
+		}
+	}
+
+	if err := s.Resume(""); err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	data, _, err := s.Next(context.Background())
+	if len(data) != 0 {
+		t.Fatalf("读后发生截断时不应返回数据，实际 %q", data)
+	}
+	if !errors.Is(err, source.ErrReset) {
+		t.Fatalf("读后发生截断应返回 ErrReset，实际 %v", err)
+	}
+	if hookErr != nil {
+		t.Fatalf("替身操作失败：%v", hookErr)
+	}
+}
+
+// TestRefreshHeadRefusesNewPrefixWithoutVerification 锁定 plan 第 7 条：
+// refreshHead 不能在没有验证旧前缀的情况下采纳新 head，否则会把
+// “新 head + 旧 offset”写进 cursor。
+func TestRefreshHeadRefusesNewPrefixWithoutVerification(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "app.log")
+	writeFile(t, path, "abc\n")
+
+	s, err := New("inst", path, 5*time.Millisecond, 1024, 1<<20)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	if err := s.Resume(""); err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+
+	s.mu.Lock()
+	oldHead, oldLen := s.head, s.headLen
+	// 原地改写前缀并让文件增长，制造“refresh 会看到新前缀”的条件。
+	if err := os.WriteFile(path, []byte("ZZZ\nmore\n"), 0o600); err != nil {
+		s.mu.Unlock()
+		t.Fatalf("WriteFile: %v", err)
+	}
+	err = s.refreshHeadLocked(true)
+	s.mu.Unlock()
+
+	if !errors.Is(err, source.ErrReset) {
+		t.Fatalf("旧前缀不匹配时应返回 ErrReset，实际 %v", err)
+	}
+	if s.head != oldHead || s.headLen != oldLen {
+		t.Fatalf("旧前缀不匹配时不应修改 head：now %q/%d, want %q/%d",
+			s.head, s.headLen, oldHead, oldLen)
+	}
+}
+
+// TestResumeRejectsInconsistentCursor 锁定 plan 第 10 条：损坏/自相矛盾的
+// cursor 必须 ErrReset，不能跳过身份校验。
+func TestResumeRejectsInconsistentCursor(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "app.log")
+	writeFile(t, path, "hello\n")
+
+	cases := []struct {
+		name string
+		pos  cursorState
+	}{
+		{"negative head len", cursorState{HeadLen: -1, Head: "x"}},
+		{"head len too large", cursorState{HeadLen: 65, Head: strings.Repeat("a", 16)}},
+		{"offset without head", cursorState{Offset: 3}},
+		{"head len without head", cursorState{HeadLen: 3}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			s, err := New("inst", path, time.Millisecond, 1024, 1<<20)
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			defer s.Close()
+
+			b, err := json.Marshal(c.pos)
+			if err != nil {
+				t.Fatalf("Marshal: %v", err)
+			}
+			err = s.Resume(source.Cursor(b))
+			if !errors.Is(err, source.ErrReset) {
+				t.Fatalf("期望 ErrReset，实际 %v", err)
+			}
+		})
+	}
+}
+
+// TestLagBytesAndCountersFollowCurrentPath 锁定 plan 第 9 条：
+// rename 后 lag 反映当前 path 的新文件，path gone 后不再拿旧 fd 的
+// size 冒充，并且有 source_rotations/source_gone 计数。
+func TestLagBytesAndCountersFollowCurrentPath(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "app.log")
+	writeFile(t, path, "old\n")
+
+	s, err := New("inst", path, 5*time.Millisecond, 1024, 1<<20)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	if err := s.Resume(""); err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	if _, _, err := s.Next(context.Background()); err != nil {
+		t.Fatalf("Next: %v", err)
+	}
+	if lag, ok := s.LagBytes(); !ok || lag != 0 {
+		t.Fatalf("读完后 lag = %d/%v，期望 0/true", lag, ok)
+	}
+
+	if err := os.Rename(path, path+".1"); err != nil {
+		t.Fatalf("rename: %v", err)
+	}
+	writeFile(t, path, "new!\n") // 5 字节
+
+	s.mu.Lock()
+	err = s.checkLocked()
+	s.mu.Unlock()
+	if err != nil {
+		t.Fatalf("checkLocked: %v", err)
+	}
+	if lag, ok := s.LagBytes(); !ok || lag != 5 {
+		t.Fatalf("轮转后 lag = %d/%v，期望 5/true（新文件）", lag, ok)
+	}
+	if r, _ := s.Counters(); r != 1 {
+		t.Fatalf("source_rotations = %d，期望 1", r)
+	}
+
+	if err := os.Remove(path); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+	s.mu.Lock()
+	err = s.checkLocked()
+	s.mu.Unlock()
+	if err != nil {
+		t.Fatalf("checkLocked after remove: %v", err)
+	}
+	if lag, ok := s.LagBytes(); ok {
+		t.Fatalf("path gone 后 lag 应为 unknown，实际 %d/true", lag)
+	}
+	if _, g := s.Counters(); g != 1 {
+		t.Fatalf("source_gone = %d，期望 1", g)
+	}
+}
+
+// TestDrainWindowOption 验证配置化的 drain 窗口按轮询次数换算。
+func TestDrainWindowOption(t *testing.T) {
+	s, err := New("inst", "x.log", 100*time.Millisecond, 1024, 1024,
+		WithDrainWindow(500*time.Millisecond))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if s.drainPolls != 5 {
+		t.Fatalf("drainPolls = %d，期望 5", s.drainPolls)
+	}
+	s2, err := New("inst", "x.log", time.Millisecond, 1024, 1024)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if s2.drainPolls != defaultDrainPolls {
+		t.Fatalf("默认 drainPolls = %d，期望 %d", s2.drainPolls, defaultDrainPolls)
+	}
+}
+
+// TestWritesAfterDrainWindowAreOutsideGuarantee 记录 plan 第 8 条明确
+// 承认的已知边界：窗口到期切换并关闭旧 fd 之后，旧文件再被写入的数据
+// 不会被本版本采集。窗口到期时 Source 会打 warning（不在本测试断言）。
+func TestWritesAfterDrainWindowAreOutsideGuarantee(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "app.log")
+	writeFile(t, path, "a\n")
+
+	s, err := New("inst", path, time.Millisecond, 1024, 1<<20,
+		WithDrainWindow(5*time.Millisecond))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	if err := s.Resume(""); err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	if _, _, err := s.Next(context.Background()); err != nil {
+		t.Fatalf("Next: %v", err)
+	}
+
+	oldF, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatalf("open old fd: %v", err)
+	}
+	defer oldF.Close()
+	if err := os.Rename(path, path+".1"); err != nil {
+		t.Fatalf("rename: %v", err)
+	}
+	writeFile(t, path, "b\n")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if _, _, err := s.Next(ctx); !errors.Is(err, source.ErrReset) {
+		t.Fatalf("等待切换应 ErrReset，实际 %v", err)
+	}
+
+	// 窗口外写入旧 fd：本版本已经不持有旧 fd，应读不到。
+	if _, err := oldF.WriteString("late\n"); err != nil {
+		t.Fatalf("write old fd: %v", err)
+	}
+	if err := s.Resume(""); err != nil {
+		t.Fatalf("Resume new file: %v", err)
+	}
+	data, _, err := s.Next(context.Background())
+	if err != nil || string(data) != "b\n" {
+		t.Fatalf("新文件读取失败：data=%q err=%v", data, err)
+	}
+
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel2()
+	data, _, err = s.Next(ctx2)
+	if len(data) != 0 || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("窗口外旧文件写入不应被采集：data=%q err=%v", data, err)
+	}
+}
+
+// TestDataReadResetsDrainIdlePolls 锁定混沌测试真实踩到的回归：
+// 旧 fd 在轮转后先空了若干次轮询，随后又有新字节；读新字节必须把
+// 空轮询计数清零，否则下一次短暂 EOF 就会立刻切换、提前关掉旧 fd。
+func TestDataReadResetsDrainIdlePolls(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "app.log")
+	writeFile(t, path, "")
+
+	s, err := New("inst", path, 5*time.Millisecond, 1024, 1<<20,
+		WithDrainWindow(100*time.Millisecond)) // drainPolls = 20
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	if err := s.Resume(""); err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+
+	oldF, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatalf("open old fd: %v", err)
+	}
+	defer oldF.Close()
+
+	if err := os.Rename(path, path+".1"); err != nil {
+		t.Fatalf("rename: %v", err)
+	}
+	writeFile(t, path, "b\n")
+
+	// 让旧 fd 空转一段时间，积累 idlePolls，但不要撑满 20 次。
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	if _, _, err := s.Next(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("空转期间应等待到超时，实际 %v", err)
+	}
+
+	s.mu.Lock()
+	before := s.idlePolls
+	s.mu.Unlock()
+	if before == 0 {
+		t.Fatal("测试前提不成立：idlePolls 应已累积")
+	}
+
+	if _, err := oldF.WriteString("late\n"); err != nil {
+		t.Fatalf("write old fd: %v", err)
+	}
+	data, _, err := s.Next(context.Background())
+	if err != nil || string(data) != "late\n" {
+		t.Fatalf("旧 fd 的新字节应被读到：data=%q err=%v", data, err)
+	}
+
+	s.mu.Lock()
+	after := s.idlePolls
+	s.mu.Unlock()
+	if after != 0 {
+		t.Fatalf("读到新字节后 idlePolls 应清零，实际 %d（之前 %d）", after, before)
+	}
+}
+
+// TestRefreshHeadDoesNotClearOnShrink 锁定 plan 第 10 条：
+// refreshHead 在文件变短时也不能把已经建立的 head 清空。
+func TestRefreshHeadDoesNotClearOnShrink(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "app.log")
+	writeFile(t, path, "abcd\n")
+
+	s, err := New("inst", path, 5*time.Millisecond, 1024, 1<<20)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	if err := s.Resume(""); err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+
+	s.mu.Lock()
+	oldHead, oldLen := s.head, s.headLen
+	if err := os.Truncate(path, 0); err != nil {
+		s.mu.Unlock()
+		t.Fatalf("Truncate: %v", err)
+	}
+	err = s.refreshHeadLocked(true)
+	s.mu.Unlock()
+
+	if err != nil {
+		t.Fatalf("文件变短时 refreshHead 应保持旧 head 而不是报错：%v", err)
+	}
+	if s.head != oldHead || s.headLen != oldLen {
+		t.Fatalf("文件变短时 refreshHead 不应清空 head：now %q/%d, want %q/%d",
+			s.head, s.headLen, oldHead, oldLen)
+	}
+}
+
+// TestCursorRefusesChangedHead 锁定 plan 第 7 条：cursor() 调 refreshHead
+// 时如果旧前缀不匹配，必须返回 ErrReset，禁止写入“新 head + 旧 offset”。
+func TestCursorRefusesChangedHead(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "app.log")
+	writeFile(t, path, "abc\n")
+
+	s, err := New("inst", path, 5*time.Millisecond, 1024, 1<<20)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	if err := s.Resume(""); err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+
+	s.mu.Lock()
+	s.off = 2
+	oldHead, oldLen := s.head, s.headLen
+	if err := os.WriteFile(path, []byte("ZZZ\nmore\n"), 0o600); err != nil {
+		s.mu.Unlock()
+		t.Fatalf("WriteFile: %v", err)
+	}
+	_, err = s.cursorLocked()
+	s.mu.Unlock()
+
+	if !errors.Is(err, source.ErrReset) {
+		t.Fatalf("旧前缀不匹配时 cursor 应返回 ErrReset，实际 %v", err)
+	}
+	if s.head != oldHead || s.headLen != oldLen {
+		t.Fatalf("cursor 失败时不应改动 head：now %q/%d, want %q/%d",
+			s.head, s.headLen, oldHead, oldLen)
+	}
+}
+
+// TestReopenFailureKeepsPendingQueue 锁定一个容易踩的边界：
+// needsReopen 时 path 暂时不存在，Resume("") 返回 ErrSourceGone 给
+// resumeWithWait 重试；此时不能把已经 pin 住的轮转文件队列丢掉。
+func TestReopenFailureKeepsPendingQueue(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "app.log")
+	writeFile(t, path, "a\n")
+
+	s, err := New("inst", path, 5*time.Millisecond, 1024, 1<<20)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	if err := s.Resume(""); err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	if _, _, err := s.Next(context.Background()); err != nil {
+		t.Fatalf("Next: %v", err)
+	}
+
+	// A→B：把 B pin 住，但先不切换。
+	if err := os.Rename(path, path+".1"); err != nil {
+		t.Fatalf("rename: %v", err)
+	}
+	writeFile(t, path, "b\n")
+	s.mu.Lock()
+	err = s.checkLocked()
+	s.mu.Unlock()
+	if err != nil {
+		t.Fatalf("checkLocked: %v", err)
+	}
+
+	// 把 A 从归档名挪回 path：现在 path 与当前 fd 又是同一个 inode，
+	// 而 B 已留在 pending 队列里。
+	if err := os.Remove(path); err != nil {
+		t.Fatalf("remove B: %v", err)
+	}
+	if err := os.Rename(path+".1", path); err != nil {
+		t.Fatalf("rename A back: %v", err)
+	}
+
+	// 就地改写 A，触发 needsReopen。
+	if err := os.WriteFile(path, []byte("zz\n"), 0o600); err != nil {
+		t.Fatalf("rewrite A: %v", err)
+	}
+	if _, _, err := s.Next(context.Background()); !errors.Is(err, source.ErrReset) {
+		t.Fatalf("就地改写应 ErrReset，实际 %v", err)
+	}
+
+	// 重开时 path 不存在：Resume("") 应失败，但 pending 不能被清空。
+	if err := os.Remove(path); err != nil {
+		t.Fatalf("remove A: %v", err)
+	}
+	if err := s.Resume(""); !errors.Is(err, source.ErrSourceGone) {
+		t.Fatalf("path 不存在时 Resume(\"\") 应返回 ErrSourceGone，实际 %v", err)
+	}
+	s.mu.Lock()
+	pendingAfterFailure := len(s.pending)
+	s.mu.Unlock()
+	if pendingAfterFailure != 1 {
+		t.Fatalf("重开失败后 pending 队列被清空：len=%d", pendingAfterFailure)
+	}
+
+	// path 重现后重试仍成功，pending 保留。
+	writeFile(t, path, "zz\n")
+	if err := s.Resume(""); err != nil {
+		t.Fatalf("path 重现后 Resume: %v", err)
+	}
+	s.mu.Lock()
+	pendingAfterRetry := len(s.pending)
+	s.mu.Unlock()
+	if pendingAfterRetry != 1 {
+		t.Fatalf("重试成功后 pending 队列丢失：len=%d", pendingAfterRetry)
+	}
+}

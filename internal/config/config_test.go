@@ -46,6 +46,9 @@ func TestLoadAppliesDefaults(t *testing.T) {
 	if cfg.MaxLineBytes != Default().MaxLineBytes {
 		t.Fatalf("max_line_bytes 未取默认值：%d", cfg.MaxLineBytes)
 	}
+	if cfg.DrainWindowMS != Default().DrainWindowMS {
+		t.Fatalf("drain_window_ms 未取默认值：%d", cfg.DrainWindowMS)
+	}
 	if cfg.Sink.Type != "stdout" {
 		t.Fatalf("sink.type = %q，期望 stdout", cfg.Sink.Type)
 	}
@@ -119,6 +122,19 @@ func TestValidateRequiresDirForFileSink(t *testing.T) {
 
 // TestValidateFillsInstanceID 验证留空时自动取 hostname，
 // 避免用户因为忘填一个字段就启动失败。
+func TestValidateRejectsNegativeDrainWindow(t *testing.T) {
+	c := Default()
+	c.InstanceID = "a"
+	c.StateDir = "/tmp/s"
+	c.Sources = []SourceConfig{{Path: "/a.log"}}
+	c.Sink = SinkConfig{Type: "stdout"}
+	c.DrainWindowMS = -1
+
+	if err := c.Validate(); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("负的 drain_window_ms 应报 ErrInvalid，实际 %v", err)
+	}
+}
+
 func TestValidateFillsInstanceID(t *testing.T) {
 	c := Default()
 	c.StateDir = "/tmp/s"

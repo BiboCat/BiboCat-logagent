@@ -16,7 +16,6 @@ package file
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -36,35 +35,10 @@ func New(dir string) (*Sink, error) {
 	if dir == "" {
 		return nil, fmt.Errorf("file sink: empty dir")
 	}
-	created, err := ensureDir(dir)
-	if err != nil {
-		return nil, err
-	}
-	if created {
-		if err := durable.SyncParent(dir); err != nil {
-			return nil, err
-		}
-		if err := durable.SyncDir(dir); err != nil {
-			return nil, err
-		}
+	if _, err := durable.EnsureDir(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("file sink: %w", err)
 	}
 	return &Sink{dir: dir}, nil
-}
-
-// ensureDir 创建目录并报告它是否是本次新建的。
-//
-// 只有“新建”时才需要 fsync 父目录；每次写都 fsync 目录会明显放大
-// 小文件 sink 的成本。
-func ensureDir(dir string) (created bool, err error) {
-	if _, statErr := os.Stat(dir); statErr == nil {
-		return false, nil
-	} else if !errors.Is(statErr, os.ErrNotExist) {
-		return false, fmt.Errorf("file sink: stat %s: %w", dir, statErr)
-	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return false, fmt.Errorf("file sink: mkdir %s: %w", dir, err)
-	}
-	return true, nil
 }
 
 // Name 实现 sink.Sink。
@@ -99,18 +73,8 @@ func (s *Sink) writeOne(r record.Record) error {
 	id := r.Key().ID()
 
 	dir := filepath.Join(s.dir, id[:2])
-	created, err := ensureDir(dir)
-	if err != nil {
+	if _, err := durable.EnsureDir(dir, 0o700); err != nil {
 		return &sink.SinkError{Op: "file sink mkdir", Failure: sink.Retryable, Err: err}
-	}
-	if created {
-		// 子目录是新建的：先让父目录记住它，再让子目录本身落盘。
-		if err := durable.SyncDir(s.dir); err != nil {
-			return &sink.SinkError{Op: "file sink fsync parent dir", Failure: sink.Retryable, Err: err}
-		}
-		if err := durable.SyncDir(dir); err != nil {
-			return &sink.SinkError{Op: "file sink fsync new dir", Failure: sink.Retryable, Err: err}
-		}
 	}
 
 	b, err := json.Marshal(sink.ToWire(r))

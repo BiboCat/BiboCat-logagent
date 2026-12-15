@@ -71,6 +71,13 @@ func exitCode(err error) int {
 }
 
 func run() error {
+	// SIGUSR1 在启动阶段也要先注册：运维可能在进程刚起来时就发信号，
+	// 如果等到 pipeline 装好才 Notify，默认动作会直接把进程终止。
+	// channel 缓冲 1，早期到达的信号会在 snapshotLoop 启动后被消费一次。
+	snapshotCh := make(chan os.Signal, 1)
+	notifySnapshot(snapshotCh)
+	defer signal.Stop(snapshotCh)
+
 	var (
 		cfgPath = flag.String("config", "/etc/logagent/config.json", "配置文件路径")
 		showVer = flag.Bool("version", false, "打印版本后退出")
@@ -130,12 +137,18 @@ func run() error {
 		return err
 	}
 
+	opts := []logfile.Option{logfile.WithLogger(logger)}
+	if cfg.DrainWindowMS > 0 {
+		opts = append(opts, logfile.WithDrainWindow(
+			time.Duration(cfg.DrainWindowMS)*time.Millisecond))
+	}
 	src, err := logfile.New(
 		cfg.InstanceID,
 		cfg.Sources[0].Path,
 		200*time.Millisecond,
 		64*1024,
 		cfg.MaxLineBytes,
+		opts...,
 	)
 	if err != nil {
 		_ = sk.Close(context.Background())
@@ -155,21 +168,15 @@ func run() error {
 	p := pipeline.New(src, sk, tracker, logger)
 
 	// SIGUSR1：输出一行与心跳同格式的即时快照，便于不重启排查。
-	snapshotCh := make(chan os.Signal, 1)
-	notifySnapshot(snapshotCh)
-	defer signal.Stop(snapshotCh)
-	go func() {
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-snapshotCh:
-				p.LogStats("sigusr1")
-			}
-		}
-	}()
+	snapshotLoop := startSignalLoop(ctx, snapshotCh, func() {
+		p.LogStats("sigusr1")
+	})
 
 	runErr := p.Run(ctx)
+
+	// Pipeline.Run 自己会 join heartbeat；这里 join SIGUSR1 循环，
+	// 然后才可以安全地关闭 sink 与 source。
+	snapshotLoop.Stop()
 
 	// 有界时间内关闭 sink（AC-12）。用独立的 context，
 	// 因为 ctx 这时已经被信号取消了。

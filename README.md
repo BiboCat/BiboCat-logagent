@@ -48,6 +48,9 @@ make test
 
 # 跑混沌测试：随机 kill -9 后验证不丢不重
 make build && python3 tools/chaos/run.py --binary ./bin/logagent
+
+# 轮转 + SIGUSR1 风暴场景（rename 每 100ms 一次，持续约 10s）
+make chaos-rotate
 ```
 
 最小可用配置：

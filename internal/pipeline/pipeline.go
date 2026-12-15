@@ -81,8 +81,18 @@ func (p *Pipeline) Run(ctx context.Context) error {
 	stream := p.src.ID()
 
 	hbCtx, hbCancel := context.WithCancel(ctx)
-	defer hbCancel()
-	go p.heartbeatLoop(hbCtx)
+	var hbWG sync.WaitGroup
+	hbWG.Add(1)
+	go func() {
+		defer hbWG.Done()
+		p.heartbeatLoop(hbCtx)
+	}()
+	// Run 返回之前必须等 heartbeat 退出：否则 main 随后关闭 source 时，
+	// heartbeat 的 Snapshot 还可能去访问已经被 Close 的源（v0.1.2 P0）。
+	defer func() {
+		hbCancel()
+		hbWG.Wait()
+	}()
 
 	// R1：没有持久化记录就是从未开始过。
 	pos, ok := p.st.Position(stream)
@@ -151,7 +161,9 @@ func (p *Pipeline) Run(ctx context.Context) error {
 			switch {
 			case errors.Is(err, source.ErrReset), errors.Is(err, source.ErrTruncated):
 				// 运行中发生轮转/截断。Source 已经确保旧 fd 被读到
-				// 连续 drainPolls 次没有新字节，才返回这个错误。
+				// 连续 drain 窗口没有新字节，才返回这个错误。
+				// 若是 rename 轮转，Source 已经把下一个文件 pin 住，
+				// 这里的 Resume("") 会采用它，而不是按当前 path 重开。
 				p.log.Warn("source rotated or truncated mid-stream; starting a new epoch",
 					"stream", stream, "epoch", epoch, "reason", err)
 				if rerr := p.st.Reset(ctx, stream, err.Error()); rerr != nil {

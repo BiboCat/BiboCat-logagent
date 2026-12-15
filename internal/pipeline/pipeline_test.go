@@ -33,6 +33,13 @@ type fakeSource struct {
 	resumeErrs []error
 	lag        int64
 	hasLag     bool
+
+	rotations uint64
+	gone      uint64
+
+	// 测试用：让 LagBytes 阻塞，验证 Run 返回前会 join heartbeat。
+	lagEntered chan struct{}
+	lagRelease chan struct{}
 }
 
 func newFakeSource(id record.StreamID, steps ...fakeStep) *fakeSource {
@@ -70,9 +77,24 @@ func (f *fakeSource) Next(ctx context.Context) ([]byte, source.Cursor, error) {
 func (f *fakeSource) Close() error { return nil }
 
 func (f *fakeSource) LagBytes() (int64, bool) {
+	if f.lagEntered != nil {
+		select {
+		case f.lagEntered <- struct{}{}:
+		default:
+		}
+	}
+	if f.lagRelease != nil {
+		<-f.lagRelease
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.lag, f.hasLag
+}
+
+func (f *fakeSource) Counters() (uint64, uint64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.rotations, f.gone
 }
 
 func (f *fakeSource) resumeCount() int {
@@ -315,6 +337,8 @@ func TestLogStatsContainsRequiredFields(t *testing.T) {
 	src := newFakeSource(stream)
 	src.lag = 42
 	src.hasLag = true
+	src.rotations = 2
+	src.gone = 1
 
 	var buf bytes.Buffer
 	log := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
@@ -331,6 +355,7 @@ func TestLogStatsContainsRequiredFields(t *testing.T) {
 	for _, want := range []string{
 		"heartbeat", "trigger=sigusr1", "bytes_read=10", "records_read=2",
 		"lag_bytes=42", "epoch_bumps=1", "send_failures=1", "last_ack_at=",
+		"source_rotations=2", "source_gone=1",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("心跳日志缺少 %q：%s", want, out)
@@ -374,4 +399,44 @@ func (b *syncBuffer) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.buf.String()
+}
+
+// TestRunJoinsHeartbeatBeforeReturning 锁定 plan 第 2 条：
+// Run 返回之前必须等 heartbeat 退出，否则 main 随后关闭 source 时
+// heartbeat 的 Snapshot 还可能访问已经关闭的源。
+func TestRunJoinsHeartbeatBeforeReturning(t *testing.T) {
+	const stream = record.StreamID("s")
+	src := newFakeSource(stream) // 没有步骤：Next 会一直阻塞到 ctx 取消
+	src.lagEntered = make(chan struct{}, 1)
+	src.lagRelease = make(chan struct{})
+	snk := newFakeSink()
+	p := New(src, snk, newTracker(t), testLogger())
+	p.heartbeatInterval = time.Millisecond
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := runInBackground(t, p, ctx)
+
+	select {
+	case <-src.lagEntered:
+	case <-time.After(2 * time.Second):
+		cancel()
+		t.Fatal("heartbeat 没有调用 LagBytes")
+	}
+
+	cancel()
+	select {
+	case <-done:
+		t.Fatal("Run 在 heartbeat 仍阻塞时返回了（没有 join）")
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	close(src.lagRelease)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("释放 heartbeat 后 Run 仍未返回")
+	}
 }

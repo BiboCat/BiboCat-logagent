@@ -5,7 +5,7 @@
 
 BINARY  := logagent
 BIN_DIR := bin
-VERSION ?= 0.1.1
+VERSION ?= 0.1.2
 LDFLAGS := -s -w -X logagent/internal/version.Version=$(VERSION)
 
 .PHONY: all build cross test test-race vet fmt fmt-check docs chaos check clean
@@ -54,6 +54,12 @@ docs:
 ## 混沌测试：随机 kill -9 后验证不丢不重
 chaos: build
 	python3 tools/chaos/run.py --binary ./$(BIN_DIR)/$(BINARY)
+
+## 混沌测试：SIGUSR1 风暴 + 每 100ms rename 轮转（持续 10s）
+chaos-rotate: build
+	python3 tools/chaos/run.py --binary ./$(BIN_DIR)/$(BINARY) \
+		--count 20000 --rate 2000 --kills 0 \
+		--rotate-every 0.1 --sigusr1-every 0.002
 
 ## 只校验示例配置
 check:
