@@ -1,6 +1,6 @@
 // Package logfile 实现日志文件源。
 //
-// v0.1.2 仍是轮询 + 单文件 + 无 inotify，但轮转与并发边界已经补齐：
+// 当前实现是轮询 + 单文件 + 无 inotify，但轮转与并发边界已经补齐：
 //
 //   - 身份判据用 (dev, ino) + 文件前缀指纹；前缀同时记录长度 HeadLen，
 //     这样空文件/短文件启动后重启不会误判；
@@ -13,7 +13,8 @@
 //     ErrReset，绝不按旧 offset 继续读；读取结束后还会再确认一次
 //     size/前缀，坏批次在 ack 之前丢弃；
 //   - 路径消失：保留旧 fd 继续读，然后等待路径重现，不再退出进程；
-//   - LagBytes / Counters 通过原子快照暴露，Snapshot 不需要碰活动 fd。
+//   - LagBytes / Counters 通过原子快照暴露，Snapshot 不需要碰活动 fd；
+//     lag 覆盖当前 fd 与所有已 pin 的轮转文件，未知时 ok=false。
 //
 // 【关键契约】本实现只在【换行符之后】才推进游标。
 //
@@ -97,6 +98,9 @@ type pinnedFile struct {
 	idOK    bool
 	head    string
 	headLen int
+	// path 是最后一次看到的路径提示；重启恢复出的 pending 只有这个，
+	// 没有打开的 fd，等到轮到它时再按身份定位。
+	path string
 }
 
 // pathSnapshot 是“一次 open + fstat + 同一 fd 读前缀”得到的一致快照。
@@ -122,13 +126,25 @@ func WithLogger(log *slog.Logger) Option {
 	return func(s *Source) { s.log = log }
 }
 
+// WithStateDir 指定 state_dir，交接日志落在 <state_dir>/handoff/ 下。
+//
+// 不设置时使用内存交接日志（只为库调用方和旧单测保留），不提供跨进程
+// 恢复保证；生产入口必须设置它。
+func WithStateDir(dir string) Option {
+	return func(s *Source) { s.stateDir = dir }
+}
+
 // WithDrainWindow 设置 rename 后旧 fd 的静默窗口。
 //
 // 窗口按轮询次数实现：polls = ceil(window / pollInterval)，至少 1 次。
 // 窗口内继续写旧 fd 的数据不会丢；窗口外的写入超出本版本保证范围。
 func WithDrainWindow(window time.Duration) Option {
 	return func(s *Source) {
-		if window <= 0 || s.pollInterval <= 0 {
+		if window <= 0 {
+			return
+		}
+		s.drainWindow = window
+		if s.pollInterval <= 0 {
 			return
 		}
 		polls := int((window + s.pollInterval - 1) / s.pollInterval)
@@ -147,7 +163,16 @@ func WithDrainWindow(window time.Duration) Option {
 type Source struct {
 	id           record.StreamID
 	path         string
+	stateDir     string
 	pollInterval time.Duration
+
+	// journal 是轮转交接日志。只记录已发现文件的身份，不保存 offset，
+	// 也不参与 Acknowledge。
+	journal *handoffLog
+
+	// curPath 是当前 fd 对应的路径（可能是被改名后的归档名），只用于
+	// 查找提示和 inotify 订阅；身份判断永远看 dev/ino + 前缀。
+	curPath string
 
 	// maxChunk 是单次读取的初始窗口。
 	maxChunk int
@@ -156,8 +181,10 @@ type Source struct {
 	// ErrLineTooLong，而不是无限扩大内存。
 	maxLineBytes int
 
-	// drainPolls 是切换文件前要求“连续多少次轮询没有新字节”。
-	drainPolls int
+	// drainPolls 是切换文件前要求“连续多少次轮询没有新字节”，主要用于
+	// 兼容旧的配置换算与观测；真正判断静默时间的是 drainWindow。
+	drainPolls  int
+	drainWindow time.Duration
 
 	// log 为 nil 时不输出 warning（库的默认行为）；main 会注入真实 logger。
 	log *slog.Logger
@@ -188,8 +215,11 @@ type Source struct {
 	// 路径重新出现后重新判身份，不退出进程。
 	gone bool
 
-	// idlePolls 是 rotated/gone 状态下“没有读到新字节”的连续轮询次数。
+	// idlePolls 是 rotated/gone 状态下“没有读到新字节”的连续检查次数；
+	// idleSince 记录这段静默开始的时间。inotify 会让检查频率远高于轮询
+	// 间隔，因此切换必须按真实静默时长判断，不能按检查次数判断。
 	idlePolls int
+	idleSince time.Time
 
 	// switchPending 表示排空旧 fd 后已经把 cur 切到某个 pinned 文件。
 	// 上层收到 ErrReset 并调用 Resume("") 时，必须采用这个 fd，而不是
@@ -197,8 +227,14 @@ type Source struct {
 	switchPending bool
 
 	// needsReopen 表示当前 fd 已失效（就地改写/截断），但 pending 队列
-	// 里的轮转文件还有效。Resume("") 应重开当前 path 到 0，同时保留队列。
+	// 里的轮转文件还有效。StartEpoch / Resume("") 应重开当前 path 到 0，
+	// 同时保留队列。
 	needsReopen bool
+
+	// startFromPending 表示当前文件已经无法定位，但交接日志里还有后续
+	// pending。StartEpoch / Resume("") 必须从最早的 pending 继续，不能
+	// 退回“按当前 path 打开”（那会跳过中间文件）。
+	startFromPending bool
 
 	// LagBytes / Counters 的原子快照。Null 时返回 ok=false。
 	lag       atomic.Int64
@@ -206,13 +242,25 @@ type Source struct {
 	rotations atomic.Uint64
 	gones     atomic.Uint64
 
+	// inotify 只负责提前唤醒；watcher 初始化失败时 watcherDisabled=true，
+	// 退化为纯轮询。wakeCh 为 nil 时 select 自动忽略该分支。
+	watcherOnce     sync.Once
+	newWatcher      func(root, file string) (fileWatcher, error)
+	watcher         fileWatcher
+	wakeCh          <-chan wakeEvent
+	watcherDisabled bool
+
 	// 测试钩子：生产路径永远为 nil。
 	//
-	// 这两个钩子让“rename 恰好发生在检查中途”和“读取之后才发生
-	// copytruncate”从概率事件变成可重复的单测。它们被持有 mu 时调用，
-	// 因此只能做文件系统操作，不能再调用 Source 的方法。
-	testAfterSnapshot func()
-	testAfterRead     func()
+	// 这些钩子让“rename 恰好发生在检查中途”“读取之后才发生
+	// copytruncate”以及交接日志落盘前后的崩溃点从概率事件变成可重复
+	// 的测试。它们被持有 mu 时调用，因此只能做文件系统操作，不能再
+	// 调用 Source 的方法。
+	testAfterSnapshot        func()
+	testAfterRead            func()
+	testBeforeHandoffPersist func()
+	testAfterHandoffPersist  func()
+	testAfterPin             func()
 }
 
 // New 创建文件源。
@@ -248,20 +296,25 @@ func New(instanceID, path string, pollInterval time.Duration, maxChunk, maxLineB
 			opt(s)
 		}
 	}
+	if s.drainWindow <= 0 {
+		s.drainWindow = time.Duration(s.drainPolls) * s.pollInterval
+	}
+	s.journal = newHandoffLog(s.id, s.stateDir)
 	return s, nil
 }
 
 // ID 实现 source.Source。
 func (s *Source) ID() record.StreamID { return s.id }
 
-// LagBytes 返回当前“已写入但尚未读取”的字节数快照。
+// LagBytes 返回当前“源端已生成、但尚未被本 Source 读出”的字节数快照。
 //
-// 这里刻意不碰活动 fd：rename 后旧 fd 的 size 不代表当前路径的 lag；
-// 路径消失时也没有可信的当前值。快照由 checkLocked 在每次轮询时更新：
+// Source 侧不包含“Pipeline 已读出但尚未 ack”的在途批次，那一部分由
+// Pipeline 在 Snapshot 中加回来（二者之和才是真正未确认的 lag）。
+// 这里刻意不碰活动 fd：快照由 checkLocked 等路径在持有锁时更新：
 //
-//   - 路径就是当前文件：size - off；
-//   - 路径已经换成新文件：新文件的 size（新 epoch 从 0 开始）；
-//   - 路径消失：ok=false，并计入 source_gone。
+//   - 当前 fd 的剩余字节（size - off）；
+//   - 所有已 pin 但还没读的轮转文件（offset 恒为 0）的完整 size；
+//   - 路径消失、当前 fd 或 pinned fd 不可 stat、尚未打开文件：ok=false。
 func (s *Source) LagBytes() (int64, bool) {
 	return s.lag.Load(), s.lagOK.Load()
 }
@@ -276,6 +329,10 @@ func (s *Source) Resume(cursor source.Cursor) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if err := s.ensureJournalLoadedLocked(); err != nil {
+		return err
+	}
+
 	if cursor == "" {
 		switch {
 		case s.switchPending && s.f != nil:
@@ -289,11 +346,14 @@ func (s *Source) Resume(cursor source.Cursor) error {
 			}
 			s.switchPending = false
 			s.needsReopen = false
+			s.startFromPending = false
 			s.rotated = len(s.pending) > 0
-			if fi, err := s.f.Stat(); err == nil {
-				s.setLagLocked(maxInt64(0, fi.Size()-s.off), true)
-			}
+			s.refreshLagLocked()
 			return nil
+
+		case s.startFromPending:
+			s.startFromPending = false
+			return s.advanceToPendingLocked(0, false)
 
 		case s.needsReopen:
 			// 当前文件被就地改写/截断：重开当前 path 到 0，但保留
@@ -301,32 +361,16 @@ func (s *Source) Resume(cursor source.Cursor) error {
 			// 注意 needsReopen 不能在 open 成功前清掉：path 暂时不存在时
 			// resumeWithWait 会重试，清掉会让下一次重试走 resetAll 丢弃
 			// pending 队列。
-			return s.openLocked(0, true)
+			return s.openPathForNewEpochLocked()
 
 		default:
 			s.resetAllLocked()
-			return s.openLocked(0, false)
+			return s.resumeEmptyLocked()
 		}
 	}
 
 	s.resetAllLocked()
-
-	var pos cursorState
-	if err := json.Unmarshal([]byte(cursor), &pos); err != nil {
-		return fmt.Errorf("%w: undecodable cursor: %v", source.ErrReset, err)
-	}
-	if err := validateCursor(pos); err != nil {
-		return err
-	}
-
-	if err := s.openLocked(pos.Offset, false); err != nil {
-		return err
-	}
-	if err := s.verifyCursorLocked(pos); err != nil {
-		s.resetAllLocked()
-		return err
-	}
-	return nil
+	return s.resumeFromCursorLocked(cursor)
 }
 
 // validateCursor 拒绝自相矛盾的游标，避免把“新 head + 旧 offset”持久化。
@@ -353,6 +397,9 @@ func validateCursor(pos cursorState) error {
 func (s *Source) Next(ctx context.Context) ([]byte, source.Cursor, error) {
 	for {
 		s.mu.Lock()
+		if s.watcher != nil && s.watcher.TakeOverflow() {
+			s.handleOverflowLocked()
+		}
 		if s.f == nil {
 			s.mu.Unlock()
 			return nil, "", source.ErrSourceGone
@@ -417,10 +464,13 @@ func (s *Source) Next(ctx context.Context) ([]byte, source.Cursor, error) {
 		switch {
 		case len(s.pending) > 0:
 			// 路径已经换文件（或路径消失但队列里还有 pin 住的旧轮转），
-			// 旧 fd 先不关：写入方可能还持有它。连续 drainPolls 次
-			// 轮询都没有新字节，才认为排空完成。
+			// 旧 fd 先不关：写入方可能还持有它。真实静默时间达到
+			// drain 窗口才认为排空完成。
 			s.idlePolls++
-			if s.idlePolls >= s.drainPolls {
+			if s.idlePolls == 1 {
+				s.idleSince = time.Now()
+			}
+			if time.Since(s.idleSince) >= s.drainWindow {
 				idle := s.idlePolls
 				if err := s.switchToPendingLocked(idle); err != nil {
 					s.mu.Unlock()
@@ -429,7 +479,7 @@ func (s *Source) Next(ctx context.Context) ([]byte, source.Cursor, error) {
 				s.mu.Unlock()
 				return nil, "", fmt.Errorf(
 					"%w: old fd drained for %d idle polls (~%s); switching to pinned file",
-					source.ErrReset, idle, time.Duration(idle)*s.pollInterval)
+					source.ErrReset, idle, s.drainWindow)
 			}
 		case s.gone:
 			// 路径消失且没有待读的轮转文件：继续等。不返回错误，
@@ -438,12 +488,17 @@ func (s *Source) Next(ctx context.Context) ([]byte, source.Cursor, error) {
 			s.idlePolls = 0
 		}
 
+		wakeCh := s.wakeCh
 		s.mu.Unlock()
 
+		timer := time.NewTimer(s.pollInterval)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return nil, "", ctx.Err()
-		case <-time.After(s.pollInterval):
+		case <-wakeCh:
+			timer.Stop()
+		case <-timer.C:
 		}
 	}
 }
@@ -453,6 +508,7 @@ func (s *Source) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	s.stopWatcherLocked()
 	err := s.closeCurrentLocked()
 	s.closePendingLocked()
 	s.setLagLocked(0, false)
@@ -519,6 +575,7 @@ func (s *Source) checkLocked() error {
 			s.noteGoneLocked()
 			return nil
 		}
+		s.setLagLocked(0, false)
 		return err
 	}
 	if s.testAfterSnapshot != nil {
@@ -526,12 +583,17 @@ func (s *Source) checkLocked() error {
 	}
 
 	if !s.sameFileLocked(snap) {
-		// 路径已经指向另一个 inode。立刻 pin 住它，但先不切换：
-		// 旧 fd 里的数据必须继续排空，切换由 drain 窗口决定。
+		// 路径已经指向另一个 inode。先把身份写入交接日志并 fsync：
+		// 在日志落盘之前被杀，这个文件属于明确不保证的边界；落盘之后
+		// 才允许 pin，重启后必须能找到它。
+		if err := s.recordDiscoveryLocked(snap, s.path); err != nil {
+			_ = snap.f.Close()
+			return err
+		}
 		s.gone = false
 		s.rotated = true
 		s.rewritten = false
-		if s.hasPendingLocked(snap.dev, snap.ino, snap.idOK) {
+		if s.hasPendingSnapshotLocked(snap) {
 			_ = snap.f.Close()
 		} else {
 			s.pending = append(s.pending, &pinnedFile{
@@ -541,7 +603,11 @@ func (s *Source) checkLocked() error {
 				idOK:    snap.idOK,
 				head:    snap.head,
 				headLen: snap.headLen,
+				path:    s.path,
 			})
+			if s.testAfterPin != nil {
+				s.testAfterPin()
+			}
 			s.rotations.Add(1)
 			s.warn("source rotation detected; pinned new file",
 				"path", s.path,
@@ -550,19 +616,20 @@ func (s *Source) checkLocked() error {
 				"pending", len(s.pending),
 			)
 		}
-		// 轮转后 heartbeat 的 lag 应反映当前 path 的新文件，而不是
-		// 旧 fd 的 size。
-		s.setLagLocked(snap.size, true)
+		// 新文件已经 pin 住；lag 同时包含旧 fd 尚未读出的字节和
+		// 新文件（以及更早的 pinned 文件）。
+		s.refreshLagLocked()
 		return nil
 	}
 
 	if err := s.checkSameLocked(snap); err != nil {
+		s.setLagLocked(0, false)
 		_ = snap.f.Close()
 		return err
 	}
 	s.gone = false
 	s.rotated = len(s.pending) > 0
-	s.setLagLocked(maxInt64(0, snap.size-s.off), true)
+	s.refreshLagLocked()
 	_ = snap.f.Close()
 	return nil
 }
@@ -609,40 +676,8 @@ func (s *Source) checkSameLocked(snap *pathSnapshot) error {
 }
 
 // switchToPendingLocked 在旧 fd 排空后切到队首的 pinned 文件。
-//
-// 切换后设置 switchPending，让上层 Reset 后的 Resume("") 直接采用这个
-// fd，而不是按当前 path 重开——后者会跳过队列中的中间文件。
 func (s *Source) switchToPendingLocked(idlePolls int) error {
-	p := s.pending[0]
-	s.pending = s.pending[1:]
-
-	_ = s.closeCurrentLocked()
-	s.f = p.f
-	s.dev, s.ino, s.idOK = p.dev, p.ino, p.idOK
-	s.off = 0
-	s.head, s.headLen = p.head, p.headLen
-	if err := s.adoptHeadLocked(); err != nil {
-		return err
-	}
-
-	s.rotated = len(s.pending) > 0
-	s.rewritten = false
-	s.gone = false
-	s.idlePolls = 0
-	s.switchPending = true
-	s.needsReopen = false
-	s.setLagLocked(0, true)
-
-	s.warn("drain window expired; switching to pinned rotated file",
-		"path", s.path,
-		"dev", s.dev,
-		"ino", s.ino,
-		"idle_polls", idlePolls,
-		"poll_interval", s.pollInterval,
-		"pending", len(s.pending),
-		"note", "writes to the old file after this window are outside the v0.1.2 guarantee",
-	)
-	return nil
+	return s.advanceToPendingLocked(idlePolls, true)
 }
 
 // adoptHeadLocked 在 offset=0 时重新计算当前 fd 的指纹。
@@ -748,33 +783,57 @@ func (s *Source) sameFileLocked(snap *pathSnapshot) bool {
 	return true
 }
 
-func (s *Source) hasPendingLocked(dev, ino uint64, idOK bool) bool {
+func (s *Source) hasPendingSnapshotLocked(snap *pathSnapshot) bool {
 	for _, p := range s.pending {
-		if !idOK || !p.idOK {
-			return true
+		e := pinnedToEntry(p)
+		if !identityCompatible(e, snap.dev, snap.ino, snap.idOK, s.path) {
+			continue
 		}
-		if p.dev == dev && p.ino == ino {
+		ok, err := verifyEntryPrefix(e, snap.f)
+		if err == nil && ok {
 			return true
 		}
 	}
 	return false
 }
 
-// takePendingLocked 从队列中取出与给定身份匹配的 pinned 文件。
+// refreshLagLocked 重算“尚未被本 Source 读出”的字节数。
 //
-// 用于 needsReopen 时重开 path：如果 path 恰好是队列里的文件，直接采用
-// 已有的 fd，避免同一文件出现两个游标（epoch 不同会让去重键失效）。
-func (s *Source) takePendingLocked(dev, ino uint64, idOK bool) *pinnedFile {
-	for i, p := range s.pending {
-		if idOK && p.idOK {
-			if p.dev != dev || p.ino != ino {
-				continue
-			}
-		}
-		s.pending = append(s.pending[:i], s.pending[i+1:]...)
-		return p
+// 覆盖当前 fd（size - off）与所有 pinned 文件（offset 恒为 0）。
+// 任何一处不可 stat、或者路径已经消失，都不能拿旧数字冒充：
+// 明确把 lag_known 设为 false。调用时必须持有 s.mu，并在锁内
+// 完成 stat，避免和 Close/切换交错。
+func (s *Source) refreshLagLocked() {
+	if s.gone || s.f == nil {
+		s.setLagLocked(0, false)
+		return
 	}
-	return nil
+	fi, err := s.f.Stat()
+	if err != nil {
+		s.setLagLocked(0, false)
+		return
+	}
+	total := maxInt64(0, fi.Size()-s.off)
+	for _, p := range s.pending {
+		if p.f == nil {
+			// 重启恢复出的 pending 还没有打开 fd，只能按路径提示 stat。
+			// 拿不到可信大小时宁可报 unknown，也不把未读数据漏算成 0。
+			pfi, err := os.Stat(p.path)
+			if err != nil {
+				s.setLagLocked(0, false)
+				return
+			}
+			total += maxInt64(0, pfi.Size())
+			continue
+		}
+		pfi, err := p.f.Stat()
+		if err != nil {
+			s.setLagLocked(0, false)
+			return
+		}
+		total += maxInt64(0, pfi.Size())
+	}
+	s.setLagLocked(total, true)
 }
 
 func (s *Source) noteGoneLocked() {
@@ -800,119 +859,6 @@ func (s *Source) setLagLocked(v int64, ok bool) {
 	}
 	s.lag.Store(v)
 	s.lagOK.Store(ok)
-}
-
-// openLocked 打开路径并定位到 offset。
-//
-// keepPending=true 用于 needsReopen：当前 fd 已经失效，但队列里的轮转
-// 文件还没有读，不能一起丢掉。
-func (s *Source) openLocked(offset int64, keepPending bool) error {
-	f, err := os.Open(s.path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return source.ErrSourceGone
-		}
-		return fmt.Errorf("logfile: open %s: %w", s.path, err)
-	}
-
-	fi, err := f.Stat()
-	if err != nil {
-		_ = f.Close()
-		return fmt.Errorf("logfile: stat %s: %w", s.path, err)
-	}
-	if fi.Size() < offset {
-		_ = f.Close()
-		return fmt.Errorf("%w: size=%d but cursor offset=%d",
-			source.ErrTruncated, fi.Size(), offset)
-	}
-
-	head, headLen, err := headFingerprintFrom(f, fi.Size())
-	if err != nil {
-		_ = f.Close()
-		return err
-	}
-	dev, ino, idOK := fileIdentity(fi)
-	size := fi.Size()
-
-	if keepPending {
-		if p := s.takePendingLocked(dev, ino, idOK); p != nil {
-			// path 就是队列里的文件：用已有 fd，避免重复打开导致
-			// 同一内容以不同 epoch 重复交付。
-			_ = f.Close()
-			_ = s.closeCurrentLocked()
-			s.f = p.f
-			s.dev, s.ino, s.idOK = p.dev, p.ino, p.idOK
-			s.off = 0
-			s.head, s.headLen = p.head, p.headLen
-			if err := s.adoptHeadLocked(); err != nil {
-				return err
-			}
-			s.rotated = len(s.pending) > 0
-			s.rewritten = false
-			s.gone = false
-			s.idlePolls = 0
-			s.switchPending = false
-			s.needsReopen = false
-			s.setLagLocked(maxInt64(0, size), true)
-			return nil
-		}
-	} else {
-		s.closePendingLocked()
-	}
-
-	_ = s.closeCurrentLocked()
-	s.f = f
-	s.dev, s.ino, s.idOK = dev, ino, idOK
-	s.off = offset
-	s.head, s.headLen = head, headLen
-	s.rotated = len(s.pending) > 0
-	s.rewritten = false
-	s.gone = false
-	s.idlePolls = 0
-	s.switchPending = false
-	s.needsReopen = false
-	s.setLagLocked(maxInt64(0, size-offset), true)
-	return nil
-}
-
-// verifyCursorLocked 校验 cursor 的身份与前缀。
-//
-// 调用前 openLocked 已经把文件打开；这里失败必须由调用方关闭 fd。
-func (s *Source) verifyCursorLocked(pos cursorState) error {
-	if s.idOK {
-		if s.dev != pos.Dev || s.ino != pos.Ino {
-			return fmt.Errorf("%w: device/inode changed (now %d/%d, cursor had %d/%d)",
-				source.ErrReset, s.dev, s.ino, pos.Dev, pos.Ino)
-		}
-	}
-
-	// 新游标带 HeadLen：只比较它记录的那段前缀。文件后来长到 64
-	// 字节以上也不影响旧前缀的匹配，这是“空文件/短文件启动后重启”
-	// 不误判的关键。
-	if pos.HeadLen > 0 {
-		got, ok, err := prefixFingerprint(s.f, pos.HeadLen)
-		if err != nil {
-			return err
-		}
-		if !ok || got != pos.Head {
-			return fmt.Errorf("%w: head fingerprint mismatch", source.ErrReset)
-		}
-		return nil
-	}
-
-	if pos.Head != "" {
-		// 兼容 v0.0 的游标：没有 HeadLen，只能按“当前前 64 字节”
-		// 比较。老版本对短文件存的是短前缀，这种情况无法可靠比较，
-		// 按保守策略当作失效（重复，但不丢）。
-		got, n, err := headFingerprint(s.f)
-		if err != nil {
-			return err
-		}
-		if n != maxHeadLen || got != pos.Head {
-			return fmt.Errorf("%w: legacy head fingerprint mismatch", source.ErrReset)
-		}
-	}
-	return nil
 }
 
 func (s *Source) closeCurrentLocked() error {
@@ -944,6 +890,8 @@ func (s *Source) resetAllLocked() {
 	s.idlePolls = 0
 	s.switchPending = false
 	s.needsReopen = false
+	s.startFromPending = false
+	s.curPath = ""
 	s.setLagLocked(0, false)
 }
 

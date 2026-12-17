@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 
@@ -31,6 +32,10 @@ import (
 
 // 优雅退出的上限（NFR-10 / AC-12）：到点必须退出，不能无限等。
 const shutdownTimeout = 5 * time.Second
+
+// 看门狗超时后的退出码。要求只是非零；和永久错误共用 1，
+// 具体原因由超时前写到 stderr 的那一行说明。
+const exitCodeShutdownTimeout = 1
 
 func main() {
 	if err := run(); err != nil {
@@ -57,7 +62,7 @@ func exitCode(err error) int {
 	if errors.Is(err, source.ErrSourceGone) {
 		return 3
 	}
-	if errors.Is(err, source.ErrLineTooLong) {
+	if errors.Is(err, source.ErrLineTooLong) || errors.Is(err, source.ErrHandoffLost) {
 		return 1
 	}
 	var swe *pipeline.SinkWriteError
@@ -114,12 +119,10 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	// v0 刻意只支持单源单流（见 docs/architecture.md §6）。
-	// 并发是 v1 的事，而它恰好是最容易翻车的地方——
-	// 先把状态机在零并发下跑对，再加并发。
-	if len(cfg.Sources) != 1 {
-		return fmt.Errorf("main: v0 只支持 1 个源，当前配置有 %d 个", len(cfg.Sources))
-	}
+	// 看门狗必须在装配依赖之前就启动：信号可能在启动阶段到达，
+	// 而“5 秒总预算”要覆盖整个进程，不只是 p.Run。
+	stopWatchdog := startShutdownWatchdog(ctx, shutdownTimeout)
+	defer stopWatchdog()
 
 	store, err := state.OpenFileStore(cfg.StateDir)
 	if err != nil {
@@ -137,7 +140,10 @@ func run() error {
 		return err
 	}
 
-	opts := []logfile.Option{logfile.WithLogger(logger)}
+	opts := []logfile.Option{
+		logfile.WithLogger(logger),
+		logfile.WithStateDir(cfg.StateDir),
+	}
 	if cfg.DrainWindowMS > 0 {
 		opts = append(opts, logfile.WithDrainWindow(
 			time.Duration(cfg.DrainWindowMS)*time.Millisecond))
@@ -167,6 +173,20 @@ func run() error {
 
 	p := pipeline.New(src, sk, tracker, logger)
 
+	return runPipeline(ctx, p, sk, snapshotCh, logger)
+}
+
+// runPipeline 是装配完成后的主循环：运行、join 后台循环、关闭 sink。
+//
+// 它不负责信号注册和看门狗——那是进程入口的职责。这样测试可以
+// 直接注入阻塞的 Source/Sink，验证同一段有界退出逻辑。
+func runPipeline(
+	ctx context.Context,
+	p *pipeline.Pipeline,
+	sk sink.Sink,
+	snapshotCh <-chan os.Signal,
+	logger *slog.Logger,
+) error {
 	// SIGUSR1：输出一行与心跳同格式的即时快照，便于不重启排查。
 	snapshotLoop := startSignalLoop(ctx, snapshotCh, func() {
 		p.LogStats("sigusr1")
@@ -179,7 +199,8 @@ func run() error {
 	snapshotLoop.Stop()
 
 	// 有界时间内关闭 sink（AC-12）。用独立的 context，
-	// 因为 ctx 这时已经被信号取消了。
+	// 因为 ctx 这时已经被信号取消了。总预算由看门狗兜底：
+	// 即使 Run 或 Close 不响应 ctx，进程也会在 5 秒时退出。
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
 	if cerr := sk.Close(shutdownCtx); cerr != nil && runErr == nil {
@@ -192,6 +213,37 @@ func run() error {
 
 	logger.Info("stopped cleanly")
 	return nil
+}
+
+// startShutdownWatchdog 启动 SIGTERM 的 5 秒总预算看门狗。
+//
+// 它只等待 ctx.Done 和定时器，不获取日志锁、sink 锁，也不调用任何
+// 业务 goroutine。因此 Source.Next 或 Sink.Write/Close 永久阻塞时，
+// 超时仍然会退出；正常路径在预算内结束时调用返回的函数停止它。
+func startShutdownWatchdog(ctx context.Context, timeout time.Duration) func() {
+	done := make(chan struct{})
+	var once sync.Once
+	go func() {
+		select {
+		case <-ctx.Done():
+		case <-done:
+			return
+		}
+
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+			// 不使用 slog：日志 handler 可能正被业务 goroutine 持有，
+			// 或者 stderr 的写入本身被上游卡住。这里只做一次短写并退出。
+			fmt.Fprintf(os.Stderr,
+				"logagent: shutdown timed out after %s; forcing exit with code %d\n",
+				timeout, exitCodeShutdownTimeout)
+			os.Exit(exitCodeShutdownTimeout)
+		case <-done:
+		}
+	}()
+	return func() { once.Do(func() { close(done) }) }
 }
 
 // buildSink 按配置构造下游。

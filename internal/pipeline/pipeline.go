@@ -38,8 +38,14 @@ type Pipeline struct {
 
 	mu                  sync.Mutex
 	stats               Stats
+	inFlightBytes       int64
 	heartbeatInterval   time.Duration
 	resumeRetryInterval time.Duration
+
+	// 测试钩子：生产路径永远为 nil。
+	testAfterStartEpoch func()
+	testAfterResetTo    func()
+	testAfterAck        func()
 }
 
 // New 创建 Pipeline。
@@ -88,7 +94,7 @@ func (p *Pipeline) Run(ctx context.Context) error {
 		p.heartbeatLoop(hbCtx)
 	}()
 	// Run 返回之前必须等 heartbeat 退出：否则 main 随后关闭 source 时，
-	// heartbeat 的 Snapshot 还可能去访问已经被 Close 的源（v0.1.2 P0）。
+	// heartbeat 的 Snapshot 还可能去访问已经被 Close 的源。
 	defer func() {
 		hbCancel()
 		hbWG.Wait()
@@ -105,21 +111,15 @@ func (p *Pipeline) Run(ctx context.Context) error {
 		switch {
 		case errors.Is(err, source.ErrReset), errors.Is(err, source.ErrTruncated):
 			// R4/R5/R6：位置语义失效（inode 复用 / 截断 / 被替换）。
-			// 自增 epoch 并从 0 重读：旧数据不丢，但绝不能拿旧 offset
-			// 去读一个新文件——那会跳过一大段真实日志。
+			// 文件源通过 StartEpoch 明确给出新 epoch 的起始 cursor，
+			// 再把它持久化；不能再用 Reset + Resume("") 的空 cursor。
 			p.log.Warn("source position is no longer valid; starting a new epoch",
 				"stream", stream, "reason", err)
-			if rerr := p.st.Reset(ctx, stream, err.Error()); rerr != nil {
-				return fmt.Errorf("pipeline: reset state: %w", rerr)
-			}
-			p.addEpochBump()
-			// 源刚刚还存在，只是位置语义失效；如果此刻新文件还没
-			// 创建出来，等它出现，不要把“轮转窗口”当成永久错误。
-			if rerr := p.resumeWithWait(ctx, ""); rerr != nil {
+			if rerr := p.startNewEpoch(ctx, stream, err.Error()); rerr != nil {
 				if ctx.Err() != nil {
 					return nil
 				}
-				return fmt.Errorf("pipeline: resume from scratch: %w", rerr)
+				return fmt.Errorf("pipeline: start new epoch: %w", rerr)
 			}
 
 		case errors.Is(err, source.ErrSourceGone):
@@ -133,7 +133,7 @@ func (p *Pipeline) Run(ctx context.Context) error {
 			return fmt.Errorf("pipeline: resume %s: %w", stream, err)
 		}
 
-		// 关键：Reset 之后必须重新取进度，否则 from 仍是旧游标，
+		// 关键：新 epoch 落盘之后必须重新取进度，否则 from 仍是旧游标，
 		// 下一次 Acknowledge 会因为 From 对不上而返回 ErrGap。
 		pos, _ = p.st.Position(stream)
 		from = pos.Cursor
@@ -152,6 +152,9 @@ func (p *Pipeline) Run(ctx context.Context) error {
 		data, next, err := p.src.Next(ctx)
 		if err == nil && len(data) > 0 {
 			p.addBytes(len(data))
+			// 从 Next 返回起，这批数据就已经离开源端、但还没有被
+			// sink 确认；在 ack 成功之前它必须继续计入 lag。
+			p.addInFlight(len(data))
 		}
 		if err != nil {
 			if ctx.Err() != nil {
@@ -162,19 +165,15 @@ func (p *Pipeline) Run(ctx context.Context) error {
 			case errors.Is(err, source.ErrReset), errors.Is(err, source.ErrTruncated):
 				// 运行中发生轮转/截断。Source 已经确保旧 fd 被读到
 				// 连续 drain 窗口没有新字节，才返回这个错误。
-				// 若是 rename 轮转，Source 已经把下一个文件 pin 住，
-				// 这里的 Resume("") 会采用它，而不是按当前 path 重开。
+				// 文件源通过 StartEpoch 明确给出新文件起点；先把新
+				// cursor 落盘，再读取，避免重启后按当前 path 跳过 B。
 				p.log.Warn("source rotated or truncated mid-stream; starting a new epoch",
 					"stream", stream, "epoch", epoch, "reason", err)
-				if rerr := p.st.Reset(ctx, stream, err.Error()); rerr != nil {
-					return fmt.Errorf("pipeline: reset state: %w", rerr)
-				}
-				p.addEpochBump()
-				if rerr := p.resumeWithWait(ctx, ""); rerr != nil {
+				if rerr := p.startNewEpoch(ctx, stream, err.Error()); rerr != nil {
 					if ctx.Err() != nil {
 						return nil
 					}
-					return fmt.Errorf("pipeline: resume after rotation: %w", rerr)
+					return fmt.Errorf("pipeline: start new epoch: %w", rerr)
 				}
 				pos, _ = p.st.Position(stream)
 				epoch = pos.Epoch
@@ -247,7 +246,11 @@ func (p *Pipeline) Run(ctx context.Context) error {
 		}); err != nil {
 			return fmt.Errorf("pipeline: acknowledge %s: %w", stream, err)
 		}
+		p.clearInFlight(len(data))
 		p.markAck()
+		if p.testAfterAck != nil {
+			p.testAfterAck()
+		}
 
 		from = next
 		offset = off
@@ -270,6 +273,56 @@ func (p *Pipeline) Run(ctx context.Context) error {
 func (p *Pipeline) writeFailure(err error) error {
 	failure, hint := sink.Classify(err)
 	return &SinkWriteError{Failure: failure, Hint: hint, Err: err}
+}
+
+// startNewEpoch 把源切到新 epoch，并先持久化新 epoch 的起始 cursor。
+//
+// 实现了 source.EpochStarter 的源由源自己确定起点（文件源还要确保持久化
+// 交接日志）；未实现的源保留旧的 Reset + Resume("") 路径。无论哪条路径，
+// 都在读取新 epoch 数据之前完成 state 落盘。
+func (p *Pipeline) startNewEpoch(ctx context.Context, stream record.StreamID, reason string) error {
+	if es, ok := p.src.(source.EpochStarter); ok {
+		for {
+			cur, err := es.StartEpoch(ctx)
+			if err == nil {
+				if cur == "" {
+					return errors.New("pipeline: source returned empty epoch-start cursor")
+				}
+				if p.testAfterStartEpoch != nil {
+					p.testAfterStartEpoch()
+				}
+				if rerr := p.st.ResetTo(ctx, stream, cur, 0, reason); rerr != nil {
+					return fmt.Errorf("pipeline: reset state: %w", rerr)
+				}
+				if p.testAfterResetTo != nil {
+					p.testAfterResetTo()
+				}
+				p.addEpochBump()
+				return nil
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if errors.Is(err, source.ErrSourceGone) {
+				// 轮转瞬间新文件还没出现：等路径回来再让源确定起点。
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(p.resumeRetryInterval):
+				}
+				continue
+			}
+			return err
+		}
+	}
+	if err := p.st.Reset(ctx, stream, reason); err != nil {
+		return fmt.Errorf("pipeline: reset state: %w", err)
+	}
+	p.addEpochBump()
+	if err := p.resumeWithWait(ctx, ""); err != nil {
+		return err
+	}
+	return nil
 }
 
 // resumeWithWait 在轮转后的短暂窗口里等待目标路径重新出现。

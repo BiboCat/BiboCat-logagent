@@ -37,12 +37,15 @@ type Config struct {
 	// DrainWindowMS 是 rename 轮转后保留旧 fd 的静默窗口（毫秒）。
 	//
 	// 窗口内继续写旧 fd 的数据不会丢；窗口到期后切换并关闭旧 fd，
-	// 之后的写入超出 v0.1.2 的保证范围（需要多 fd 常驻才能覆盖）。
+	// 之后的写入超出当前版本的保证范围（需要多 fd 常驻才能覆盖）。
 	// 窗口按 poll_interval 向上取整为轮询次数（至少 1 次）。
 	// 0 表示使用默认值，负值非法。
 	DrainWindowMS int `json:"drain_window_ms"`
 
-	// Sources 是本机要采集的日志路径（v0 只支持 1 个）。
+	// Sources 是本机要采集的日志路径。
+	//
+	// 当前版本只支持 1 个源；上限由 Validate 的“当前版本能力”
+	// 校验统一执行，--check 与正常启动都经过同一个入口。
 	Sources []SourceConfig `json:"sources"`
 
 	// Sink 是日志的去处。
@@ -51,7 +54,7 @@ type Config struct {
 
 // SourceConfig 描述一个日志源。
 //
-// v0.1.1 暂不支持 sources[].tags：该字段已从配置结构中移除，
+// 当前版本暂不支持 sources[].tags：该字段已从配置结构中移除，
 // 避免"配置了却被静默忽略"。标签能力等真正进入载荷时再加回。
 type SourceConfig struct {
 	// Path 是日志文件路径。v0 只支持单个具体文件；
@@ -85,7 +88,7 @@ func Default() *Config {
 // Load 读取并校验配置文件。
 //
 // 缺失的字段沿用 Default() 的值，而不是变成零值——这样配置文件
-// 可以只写它关心的字段。例外是 sink.type：v0.1.1 起必须显式填写，
+// 可以只写它关心的字段。例外是 sink.type：必须显式填写，
 // 不能让“忘了配”静默变成不持久化的 stdout。
 func Load(path string) (*Config, error) {
 	b, err := os.ReadFile(path)
@@ -141,6 +144,12 @@ func (c *Config) Validate() error {
 
 	if len(c.Sources) == 0 {
 		return fmt.Errorf("%w: sources must not be empty", ErrInvalid)
+	}
+	// 当前版本能力：只支持单源。放在 Validate 而不是 main 里，
+	// 是为了让 --check 与正常启动永远走同一套判断，不会出现
+	// “检查通过、启动拒绝”。
+	if len(c.Sources) != 1 {
+		return fmt.Errorf("%w: sources: current version supports exactly 1 source, got %d", ErrInvalid, len(c.Sources))
 	}
 	for i, s := range c.Sources {
 		if s.Path == "" {

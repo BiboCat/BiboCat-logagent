@@ -5,10 +5,10 @@
 
 BINARY  := logagent
 BIN_DIR := bin
-VERSION ?= 0.1.2
+VERSION ?= 0.1.3
 LDFLAGS := -s -w -X logagent/internal/version.Version=$(VERSION)
 
-.PHONY: all build cross test test-race vet fmt fmt-check docs chaos check clean
+.PHONY: all build cross test test-race vet fmt fmt-check docs chaos chaos-rotate chaos-full check clean
 
 all: fmt-check vet docs test build
 
@@ -60,6 +60,12 @@ chaos-rotate: build
 	python3 tools/chaos/run.py --binary ./$(BIN_DIR)/$(BINARY) \
 		--count 20000 --rate 2000 --kills 0 \
 		--rotate-every 0.1 --sigusr1-every 0.002
+
+## 混沌测试：轮转 + kill -9 + SIGUSR1 + SIGTERM 组合场景
+chaos-full: build
+	python3 tools/chaos/run.py --binary ./$(BIN_DIR)/$(BINARY) \
+		--count 20000 --rate 2000 --kills 8 \
+		--rotate-every 0.2 --sigusr1-every 0.01
 
 ## 只校验示例配置
 check:

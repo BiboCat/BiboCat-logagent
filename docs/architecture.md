@@ -86,7 +86,15 @@ type Source interface {
     Next(ctx context.Context) (data []byte, next Cursor, err error)
     Close() error
 }
+
+// 可选能力：位置语义失效后，由源确定新 epoch 的起点。
+type EpochStarter interface {
+    StartEpoch(ctx context.Context) (Cursor, error)
+}
 ```
+
+`EpochStarter` 不扩大 `Source` 主体。文件源实现它，使 `state.log` 在新 epoch
+保存确定的起始 cursor，而不是空串；还没有“起点是什么”的源继续走旧路径。
 
 **契约要点**：
 
@@ -104,6 +112,7 @@ type Source interface {
 | `ErrTruncated`   | 文件变短（copytruncate）      | `epoch++`，从 0 重读     |
 | `ErrReset`       | 位置语义失效（inode 复用、前缀指纹不匹配、同 inode 就地改写） | `epoch++`，从 0 重读     |
 | `ErrLineTooLong` | 单条记录超过 `max_line_bytes` | **停下来报错**，不静默截断（D12） |
+| `ErrHandoffLost` | 交接日志损坏，或 cursor / 交接日志要求的文件无法定位/校验 | 永久错误，失败关闭，不跳过该条目去读更晚的文件 |
 
 ### 3.2 Sink
 
@@ -142,10 +151,15 @@ type Batch struct {
 func (t *Tracker) Position(stream record.StreamID) (Position, bool)
 func (t *Tracker) Acknowledge(ctx context.Context, b Batch) error
 func (t *Tracker) Reset(ctx context.Context, stream record.StreamID, reason string) error
+func (t *Tracker) ResetTo(ctx context.Context, stream record.StreamID, cursor source.Cursor, offset uint64, reason string) error
 ```
 
-**刻意不提供 `SetCursor` / `SetOffset`**。`Acknowledge` 是**唯一**能推进进度的入口——
-这是 I1 的物理保证：你无法把「推进进度」和「sink 已确认」分开调用。
+**刻意不提供 `SetCursor` / `SetOffset`**。`Acknowledge` 是**唯一**能推进同一 epoch
+进度的入口——这是 I1 的物理保证：你无法把「推进进度」和「sink 已确认」分开调用。
+
+`ResetTo` 只用于源进入新 epoch 时建立起点：它自增 epoch 并写入新 cursor，
+不校验 `From`，不能越过任何未确认记录。文件源的新 epoch 起点由 `StartEpoch`
+给出且必须非空；`Reset` 保留给尚不支持 `EpochStarter` 的源。
 
 `Acknowledge` 的校验：
 
@@ -177,7 +191,7 @@ Go 没有 typestate，编译器帮不上忙，所以只能用「让错误写法�
 | **DurableCursor** | 磁盘  | **只有** sink 返回 `nil` 之后 | 重启后从哪恢复           |
 | **WAL 回收水位**      | 磁盘  | ack 之后                  | 决定哪段 WAL 可以删除（I2） |
 
-**无 WAL 时（v0/v1 默认）**：两个水位合一，`DurableCursor` 就是「已确认」位置。
+**当前实现（无 WAL）**：两个水位合一，`DurableCursor` 就是「已确认」位置。
 崩溃后从 `DurableCursor` 重读源文件 → 重发 → 产生重复 → 被 sink 幂等吃掉。
 这就是 checkpoint-on-ack。
 
@@ -204,10 +218,11 @@ Go 没有 typestate，编译器帮不上忙，所以只能用「让错误写法�
 
 实现方式（`source/logfile`）：
 
-1. 读到 `n` 字节后，用 `LastIndexByte` 找最后一个 `\n`
-2. 只消费到该位置（`consumed = idx + 1`）
-3. 多余字节用 `Seek(consumed-n, io.SeekCurrent)` **退回文件**，下次再读
-4. 整块没有换行符 → 退回全部，安静等待（写入方还没写完，是正常状态）
+1. 用 `ReadAt` 从当前 offset 读一个窗口，不共享文件偏移
+2. 用 `LastIndexByte` 找窗口内最后一个 `\n`
+3. 只消费到该位置（`consumed = idx + 1`），推进 offset 并返回这段完整记录
+4. 窗口内没有换行符 → 不推进 offset，下次从同一位置重读（写入方还没写完是正常状态）；
+   窗口读满仍无换行则扩大窗口，直到 `max_line_bytes`
 
 这个 bug 真实发生过：端到端测试里 `state.log` 出现 `cursor.off=65536` 而
 `offset=65502`，差值正好是那条未闭合记录的字节数。回归测试：
@@ -232,28 +247,77 @@ Go 没有 typestate，编译器帮不上忙，所以只能用「让错误写法�
 选择报错而不是静默截断（D12）：截断会产出内容错误的记录，而且它占一个**正常的位置键**，
 事后极难发现。让 agent 停下来并报清楚原因，符合「宁可停住，不可丢」。
 
-### 5.4 轮转检测
+### 5.4 轮转检测与交接
 
 四种形态的信号与处理：
 
 | 形态             | 检测信号                    | 处理                                            |
 | -------------- | ----------------------- | --------------------------------------------- |
-| `rename` 轮转    | 路径处 `(dev, ino)` 变化     | 立即 open 并 pin 新文件；旧 fd 读到 EOF，连续 drain 窗口无新字节后 `epoch++`，按 pin 队列切到下一个文件 |
-| `copytruncate` | 同 inode，`size < offset` 或前缀指纹不匹配 | 立即 `epoch++`，从 0 重读                          |
-| 轮转后压缩（`.gz`）   | 路径被改名并压缩              | 不读取归档文件；只跟随路径处的新文件                          |
+| `rename` 轮转    | 路径处 `(dev, ino)` 变化     | 先写交接日志并 fsync，再 pin 新文件；旧 fd 读到 EOF，连续 drain 窗口无新字节后 `epoch++`，按发现顺序切到下一个文件 |
+| `copytruncate` | 同 inode，`size < offset` 或前缀指纹不匹配 | 没有 pending 时 `epoch++`，从 0 重读；有 pending 时失败关闭            |
+| 轮转后压缩（`.gz`）   | 路径被改名并压缩              | 不读取压缩后的新文件；只跟随路径处能被 identity 校验定位的文件            |
 | unlink 但写入方仍持有 | 路径不存在、fd 仍可读            | 继续读到 EOF；路径不存在期间等待，路径重现后重新判身份                |
 
-**pin 队列（v0.1.2）**：检测到新 inode 时不能等旧 fd 排空后按当前 path 重开，
-否则 A→B→C 连续轮转只会打开 C，B 从未被 open。现在每个发现的新文件立刻
-持有 fd，按发现顺序排队；旧 fd 排空后切换到队首，上层 `epoch++` 后
-`Resume("")` 直接采用这个 fd。身份检查改为“一次 open + fstat + 同一 fd 读前缀”，
-读后还会再确认 size 与前缀；就地改写导致的坏批次在 ack 前丢弃。
+**发现即交接**。发现一个新文件的过程固定为：
 
-**drain 窗口（v0.1.2）**：窗口由 `drain_window_ms`（默认 600ms，约等于默认
-200ms 轮询 × 3 次）配置。窗口内写入旧 fd 的数据会继续被读取；窗口到期后
-切换并关闭旧 fd，切换时记录 warning。**窗口外**对旧 fd 的写入不在当前
-保证范围内；要做到任意时长不丢，需要在源端常驻多个 fd / 多个 epoch 的状态机，
-留待后续版本评估。
+1. 用一次 `open + fstat + 同一 fd 读前缀` 建立一致快照；
+2. 把它的身份写入交接日志并 `fsync`；
+3. 之后才允许 pin 住 fd 并加入内存 pending 队列。
+
+交接日志在 `<state_dir>/handoff/<sha256(StreamID)>.json`，保存的是
+“已经发现、但尚未证明被 state cursor 越过”的文件身份：`(dev, ino)`（可用时）、
+`id_ok`、前缀指纹及其长度、上次看到的路径。它**不保存 offset，不记录 ack，
+不参与 `Acknowledge`**；`state.log` 仍是唯一进度真相。当前文件也会记账：空的
+state cursor 加空交接日志时，先把当前文件写入日志，才允许读取。日志写入失败时
+关闭新 fd 并返回错误，不 pin、不切换。
+
+**恢复顺序**。`Resume` 先读交接日志（文件不存在视为空；损坏、CRC 失败、版本
+未知或 stream 不一致都返回 `ErrHandoffLost`），再按 state cursor 定位当前文件：
+
+- 当前文件能定位：按 cursor 的 offset 续读；交接日志中当前条目之后的条目就是
+  pending，按发现顺序恢复。查找顺序为当前 path、条目记录的上次路径、源路径所在
+  目录树内按身份扫描。
+- 当前文件找不到但还有 pending：记录告警，不按当前 path 打开更晚的文件；
+  `StartEpoch` 从最早、可定位的 pending 继续新 epoch。
+- 当前文件找不到且没有 pending：沿既有路径做身份校验，走 `ErrReset` /
+  `ErrSourceGone`。
+- pending 条目找不到，或当前文件已失效且仍有 pending：返回 `ErrHandoffLost`
+  并失败关闭，不跳过它去读后面的文件。
+- state cursor 为空但交接日志非空：从最早条目保守重放，不额外自增 epoch。
+- state cursor 为空且交接日志为空：按当前 path 打开，并把当前文件写入日志。
+
+目录树查找以源 path 所在目录为根（源 path 或父目录是符号链接时先解析一次），
+不跟随扫描中的符号链接、不跨文件系统，按稳定顺序遍历；深度上限 8、最多访问
+50000 个目录项。读取或权限错误会记录在“搜索不完整”的原因里，不能静默声称
+文件不存在。
+
+**切换与新 epoch**。drain 窗口按真实经过时间判断（`drain_window_ms`），不是按
+检查次数：inotify 会让检查频率远高于轮询间隔。旧 fd 在窗口内继续被读取；窗口
+到期后切换，切换时记录 warning。进入新 epoch 时，文件源实现 `EpochStarter`，
+由 `StartEpoch` 定位下一个文件（pinned 文件、最早 pending，或当前 path）并返回
+**非空起始 cursor**；Pipeline 先调用 `state.ResetTo` 把它落盘，然后才读取新
+epoch。崩溃在 `StartEpoch` 与 `ResetTo` 之间时，旧 cursor 与交接日志仍足以
+重新定位；崩溃在 `ResetTo` 之后时，新 cursor 直接定位新文件。
+
+清理只删除“当前文件条目之前”的前缀，时机是下一次 `Resume` 或切换准备时；
+清理失败只告警，不阻塞读取，下一次恢复会把多留下的旧条目按当前 cursor 忽略。
+
+**inotify 的边界**。inotify watcher 只负责提前唤醒：监听源目录和当前文件，
+事件合并成一次“重新检查”。正确性仍由轮询、身份比较和交接日志承担；初始化
+失败、add watch 失败或读取失败都退回轮询，不退出进程。`IN_Q_OVERFLOW` 设置
+溢出标记并触发一次目录树重扫，刷新尚未打开的 pending 路径提示；重扫不读数据、
+不推进 ack。`Close` 关闭 inotify fd 并 join 读取 goroutine。
+
+**pin 队列与身份**：检测到新 inode 时不能等旧 fd 排空后按当前 path 重开，
+否则 A→B→C 连续轮转只会打开 C，B 从未被 open。每个新文件必须先完成交接日志
+落盘，再按发现顺序排队；旧 fd 排空后切换到队首，上层进入新 epoch 后使用这个
+fd。身份检查是“一次 open + fstat + 同一 fd 读前缀”，读后还会再确认 size 与
+前缀；就地改写导致的坏批次在 ack 前丢弃。
+
+**drain 窗口**：窗口由 `drain_window_ms`（默认 600ms）配置。窗口内写入旧 fd
+的数据会继续被读取；窗口到期后切换并关闭旧 fd，切换时记录 warning。**窗口外**
+对旧 fd 的写入不在保证范围内；要做到任意时长不丢，需要在源端常驻多个 fd /
+多个 epoch 的状态机。
 
 **inode 复用防御**（任一不匹配即视为新文件）：
 
@@ -265,13 +329,35 @@ Go 没有 typestate，编译器帮不上忙，所以只能用「让错误写法�
 只用 offset 判断是危险的：重启后 inode 号会被系统回收复用，
 按旧 offset 去读一个新文件，会**直接跳过一大段真实日志**。
 
-### 5.5 轮询模型的边界
+### 5.5 lag 的统计口径
 
-- 延迟上限等于轮询间隔（200 ms）。
+`lag_bytes` 是**源端已生成、但尚未被 sink 确认**的字节数，不是“当前文件
+还没读的字节数”。它由两部分相加：
+
+- Source 侧：当前 fd 的剩余字节（`size - off`）+ 所有 pending（已 pin 的 fd，
+  或交接日志里尚未打开、按路径提示 stat 的文件）；
+- Pipeline 侧：已经通过 `Next` 读出、但还没成功 `Acknowledge` 的在途批次。
+
+Source 不知道 ack 是否发生，Pipeline 也不解析文件；把 lag 拆成这两部分，
+才能让 sink 阻塞时在途批次仍计入 lag，同时不把 `Cursor` 语义泄漏进内核。
+任一部分无法取得可信值（路径消失、fd 不可 stat 等）时，心跳输出
+`lag_known=false`、`lag_bytes=-1`，不使用 0 冒充未知。
+
+### 5.6 发现延迟与模型边界
+
+- 正常情况下由 inotify 提前唤醒，发现延迟不再等于轮询间隔；inotify 不可用时
+  延迟上限为轮询间隔（默认 200ms）。
+- 事件只触发重新检查，不携带读取决定；事件丢失由轮询兜底。
 - rename 后如果写入方持续写旧 fd，切换会继续等待旧 fd 静默；只有连续 drain
   窗口没有新字节才切换，新文件在这之后才被读。
 - drain 窗口外的旧 fd 写入不保证送达；窗口到期切换时记录 warning。
-- `.gz` 归档文件不读取；只跟随路径处的新文件。
+- inotify 队列溢出期间出现又消失、已经不在磁盘上的文件无法恢复；外部在停机
+  期间删除或把文件压缩成新文件，也属于无法恢复的边界。
+- 文件出现后在 agent 打开并写入交接日志之前就被改名/删除，不属于已发现文件
+  的保证范围；文件被移出源路径所在目录树、就地截断/改写导致身份不匹配，也
+  不在完整恢复保证内。
+- 交接日志损坏或 required pending 无法定位时失败关闭，不静默重建。
+- `.gz` 归档文件不读取；只跟随路径处能被身份校验定位的文件。
 - 多行日志按行切分。
 - inode 复用防御依赖 `(dev, ino)` 与前缀指纹，不使用 `btime`。
 
@@ -294,9 +380,14 @@ Go 没有 typestate，编译器帮不上忙，所以只能用「让错误写法�
 
 | 路径                          | 内容                                    |
 | --------------------------- | ------------------------------------- |
-| `<state_dir>/state.log`     | 进度记录，append-only，权限 `0600`            |
-| `<state_dir>/instance_id`   | 本机实例标识（当前直接取 hostname）                 |
-| `<state_dir>/state.version` | 格式版本号（当前版本号写在每行的 `v` 字段里）              |
+| `<state_dir>/state.log` | 进度记录，append-only，权限 `0600` |
+| `<state_dir>/handoff/<sha256(StreamID)>.json` | 轮转交接日志：已发现但未证明被 cursor 越过的文件身份，快照替换，权限 `0600` |
+
+交接日志是一个完整 JSON 快照（不是 append-only）：`v`、`stream`、`crc`、
+`entries`。`entries` 按发现顺序排列，每条只含 `dev`、`ino`、`id_ok`、`path`、
+`head`、`head_len`；不写 offset，不写 ack。写入顺序为同目录临时文件 → 写完整 →
+`fsync` → `rename` 覆盖 → `durable.SyncDir`；读取时 CRC 或版本不匹配就失败关闭。
+条目上限 4096，超过上限返回 `ErrHandoffLost`。
 
 `state.log` 每行：
 
@@ -317,7 +408,8 @@ Go 没有 typestate，编译器帮不上忙，所以只能用「让错误写法�
    - crc 失败或 JSON 不完整 → 停止，丢弃该行及之后所有行（I6：回退不前进）
    - 同一 stream 出现多次 → 后面的覆盖前面的
 3. 截断文件到最后一个合法行的末尾，避免脏尾部每次启动都被重扫
-4. 若版本不匹配 → 走迁移；迁移失败则按 I6 保守回退
+4. 若版本不匹配 → 视为不可信行并按 I6 回退；引入新 schema 时必须在
+   这里提供迁移，迁移失败仍按 I6 保守回退
 ```
 
 **I6 的落地**：任何校验失败都解释为「可能没送到」→ 用更早的进度 → 重发 →
@@ -347,27 +439,28 @@ sink.Write(batch) 返回 nil
 
 ## 7. 崩溃恢复分支
 
-启动时对每个流走这张表。**这是实现的核心，也是混沌测试要逐条覆盖的对象。**
+下表是恢复与失败分支的**设计契约**；实际能力与限制见 [README](../README.md)
+与 CHANGELOG。**这是实现的核心，也是混沌测试要逐条覆盖的对象。**
 
 | 分支      | 条件                   | 动作                                        | 是否可能重复 |
 | ------- | -------------------- | ----------------------------------------- | ------ |
 | **R1**  | `state.log` 不存在      | 全新启动，所有流从 0                               | —      |
 | **R2**  | `state.log` 尾部撕裂     | 丢弃最后一条不完整行，用之前的进度                         | 是（安全）  |
 | **R3**  | 启动时源路径不存在            | 退出码 3，交由 systemd 退避重启                     | —      |
-| **R4**  | 源 inode 变了           | 立即 pin 新文件；旧 fd 排空（drain 窗口无新字节）；`epoch++`；从 0 读 pinned 文件 | —      |
+| **R4**  | 源 inode 变了           | 交接日志落盘后 pin 新文件；旧 fd 排空（drain 窗口无新字节）；`epoch++`；从 0 读 pinned 文件 | —      |
 | **R5**  | 源变短（`offset > size`） | `epoch++`，从 0 重读                          | 否      |
 | **R6**  | 前缀指纹不匹配              | 判定为文件被改写或 inode 复用；`epoch++`，从 0 重读      | —      |
 | **R7**  | 持久化位置不在记录边界上         | **理论上不应发生（I4）**。若发生：回退到本记录起点重读            | 是（安全）  |
-| **R8**  | sink 不可达             | 进度不动，退避重试，`lag` 上升，超阈值告警                  | 是（安全）  |
+| **R8**  | sink 不可达             | 进度不动，进程以非零码退出，由 systemd 重启；`lag` 上升            | 是（安全）  |
 | **R9**  | 永久失败（poison）         | 写 DLQ → 跳过并推进水位 → 计数告警                    | —      |
 | **R10** | 状态版本不匹配              | 迁移；失败则保守回退                                | 是（安全）  |
+| **R11** | 当前文件找不到，交接日志还有 pending | 告警；从最早、可定位的 pending 进入新 epoch；不按当前 path 跳过它 | 是（安全）  |
+| **R12** | pending 找不到 / 交接日志损坏  | `ErrHandoffLost` 失败关闭，不跳过该条目去读更晚文件            | —      |
 
 **注意 R3 的隐藏损失**：agent 停机期间如果 logrotate 把文件转走并压缩 / 删除，
 那段数据永久丢失。唯一的缓解手段是让**源端保留期 > 最长计划停机时间**（见 NFR 3.5）。
 
 运行中路径消失不走 R3：Source 保留旧 fd 读到 EOF，等待路径重现后重新判身份，进程不退出。
-
-实现现状：R1–R8 已实现。
 
 ---
 
@@ -382,9 +475,10 @@ sink.Write(batch) 返回 nil
 | **v2** | sender 按 `stream` 哈希分到 N 个 worker（同流串行、跨流并行） | 吞吐、保序          |
 | **v3** | WAL 写入者独立 goroutine + 组提交                    | 全量             |
 
-v0.1.2 仍只有一个 reader goroutine；新增的 heartbeat 与 `SIGUSR1` 循环只是
-观察者：它们只读 Source 的原子快照，并且在 `Run` / `main` 返回前被 join，
-不会与 `Close` 重叠。真正的多流并发（每流一个 reader）仍是 v1 的事。
+当前实现仍只有一个 reader goroutine；inotify watcher 只是唤醒者，heartbeat
+与 `SIGUSR1` 循环只读 Source 的原子快照，它们在 `Run` / `main` 返回前被 join，
+不会与 `Close` 重叠。watcher 的 `Close` 也会 join 自己的读取 goroutine。
+表中的多流并发模型是设计演进方向，不是当前能力。
 
 **保序规则**：同一个 `stream` 上任何时刻**最多一个在途批次**。跨流可并发。
 

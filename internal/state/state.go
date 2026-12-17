@@ -172,6 +172,32 @@ func (t *Tracker) Reset(ctx context.Context, stream record.StreamID, reason stri
 	return nil
 }
 
+// ResetTo 在源进入新 epoch 时调用：自增 epoch，并把新 epoch 的起始
+// cursor 持久化进去。
+//
+// 与 Reset 的区别：文件源必须保存“新 epoch 从哪个文件、哪个 offset
+// 开始”，不能写空 cursor；否则重启后只能按当前路径重开，可能跳过轮转
+// 文件。它不是 Acknowledge：不校验 From、不能越过未确认记录，调用者
+// 必须保证上一批已经确认且没有并发写进度。
+func (t *Tracker) ResetTo(ctx context.Context, stream record.StreamID, cursor source.Cursor, offset uint64, reason string) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	cur := t.pos[stream]
+	next := Position{
+		Stream:  stream,
+		Epoch:   cur.Epoch + 1,
+		Cursor:  cursor,
+		Offset:  offset,
+		Updated: time.Now().UTC(),
+	}
+	if err := t.store.Append(next); err != nil {
+		return fmt.Errorf("state: persist reset %s: %w", stream, err)
+	}
+	t.pos[stream] = next
+	return nil
+}
+
 // Snapshot 返回所有流进度的副本，用于指标上报与调试。
 func (t *Tracker) Snapshot() map[record.StreamID]Position {
 	t.mu.Lock()

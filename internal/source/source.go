@@ -43,7 +43,28 @@ var (
 	// 而且它会占一个正常的位置键，事后极难发现。
 	// 让 agent 停下来并报清楚原因，符合"宁可停住，不可丢"的取值。
 	ErrLineTooLong = errors.New("source: record exceeds max_line_bytes")
+
+	// ErrHandoffLost 表示交接日志损坏，或 state cursor / 交接日志要求的
+	// 待读文件无法定位/校验。
+	//
+	// 这是永久错误：上层不得据此跳过当前文件去读后面的文件，也不能
+	// 忽略交接日志重建列表。宁可停下，不可跳过尚未确认的数据。
+	ErrHandoffLost = errors.New("source: handoff state lost")
 )
+
+// EpochStarter 是 Source 的可选能力：位置语义失效后，由源自己确定
+// 新 epoch 的起点，并返回该起点的 cursor。
+//
+// 设计成独立接口而不是扩大 Source：还没解决“起点是什么”的源可以继续
+// 走旧的 Reset + Resume("") 路径；文件源必须实现它，以保证
+// state.log 中的新 epoch cursor 指向确定的新文件，而不是空串。
+type EpochStarter interface {
+	// StartEpoch 在 Next 或 Resume 返回 ErrReset / ErrTruncated 后被调用。
+	// 它把源定位到新 epoch 的起点并返回该起点的 cursor；返回的 cursor
+	// 必须非空。调用方在它之后必须先把 cursor 通过 state.ResetTo 落盘，
+	// 才能把这个 epoch 的数据交给 sink。
+	StartEpoch(ctx context.Context) (Cursor, error)
+}
 
 // Source 是可重放的日志来源。
 //

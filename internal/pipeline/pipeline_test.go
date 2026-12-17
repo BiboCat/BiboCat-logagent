@@ -108,6 +108,11 @@ type fakeSink struct {
 	batches [][]record.Record
 	err     error
 	written chan []record.Record
+
+	// 测试用：Write 写入记录后通知 entered，然后阻塞到 release 关闭。
+	// 用来验证“sink 阻塞期间，在途批次仍计入 lag”。
+	writeEntered chan struct{}
+	writeRelease chan struct{}
 }
 
 func newFakeSink() *fakeSink {
@@ -123,6 +128,13 @@ func (s *fakeSink) Write(ctx context.Context, batch []record.Record) error {
 	cp := append([]record.Record(nil), batch...)
 	s.batches = append(s.batches, cp)
 	s.mu.Unlock()
+
+	if s.writeEntered != nil {
+		s.writeEntered <- struct{}{}
+	}
+	if s.writeRelease != nil {
+		<-s.writeRelease
+	}
 
 	if err != nil {
 		return err
@@ -438,5 +450,121 @@ func TestRunJoinsHeartbeatBeforeReturning(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("释放 heartbeat 后 Run 仍未返回")
+	}
+}
+
+// waitForSnapshot 轮询直到 cond 为真，或超时失败。
+func waitForSnapshot(t *testing.T, p *Pipeline, cond func(Stats) bool) Stats {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		st := p.Snapshot()
+		if cond(st) {
+			return st
+		}
+		time.Sleep(time.Millisecond)
+	}
+	st := p.Snapshot()
+	t.Fatalf("等待 Snapshot 条件超时，最后状态：%+v", st)
+	return st
+}
+
+// TestSnapshotLagIncludesInFlightBatch 锁定 plan 第 3 条：
+// sink.Write 阻塞时，已从源读出但尚未 ack 的批次必须继续计入 lag，
+// 不能显示成 0。
+func TestSnapshotLagIncludesInFlightBatch(t *testing.T) {
+	const stream = record.StreamID("s")
+	src := newFakeSource(stream, fakeStep{data: []byte("abc\n"), cur: "c1"})
+	src.lag = 10
+	src.hasLag = true
+	snk := newFakeSink()
+	snk.writeEntered = make(chan struct{}, 1)
+	snk.writeRelease = make(chan struct{})
+
+	p := New(src, snk, newTracker(t), testLogger())
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := runInBackground(t, p, ctx)
+
+	select {
+	case <-snk.writeEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("sink.Write 没有被调用")
+	}
+
+	// 源侧剩余 10 字节 + 在途批次 4 字节。
+	st := p.Snapshot()
+	if !st.LagKnown || st.LagBytes != 14 {
+		t.Fatalf("sink 阻塞时 lag = %d/%v，期望 14/true（源 10 + 在途 4）",
+			st.LagBytes, st.LagKnown)
+	}
+
+	close(snk.writeRelease)
+	st = waitForSnapshot(t, p, func(st Stats) bool { return !st.LastAckAt.IsZero() })
+	if !st.LagKnown || st.LagBytes != 10 {
+		t.Fatalf("ack 后 lag = %d/%v，期望 10/true（只剩源侧未读）",
+			st.LagBytes, st.LagKnown)
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run 未返回")
+	}
+}
+
+// TestSnapshotLagKnownDistinguishesUnknownFromZero 锁定 plan 第 5 条：
+// lag_known=false 与 lag_bytes=0 必须是两件不同的事。
+func TestSnapshotLagKnownDistinguishesUnknownFromZero(t *testing.T) {
+	const stream = record.StreamID("s")
+	src := newFakeSource(stream)
+	p := New(src, newFakeSink(), newTracker(t), testLogger())
+
+	st := p.Snapshot()
+	if st.LagKnown || st.LagBytes != -1 {
+		t.Fatalf("源无法提供 lag 时 = %d/%v，期望 -1/false", st.LagBytes, st.LagKnown)
+	}
+
+	src.mu.Lock()
+	src.lag = 0
+	src.hasLag = true
+	src.mu.Unlock()
+
+	st = p.Snapshot()
+	if !st.LagKnown || st.LagBytes != 0 {
+		t.Fatalf("可信的 0 lag = %d/%v，期望 0/true", st.LagBytes, st.LagKnown)
+	}
+}
+
+// TestHeartbeatContainsLagKnown 锁定心跳字段：lag_known 与 lag_bytes 同时出现。
+func TestHeartbeatContainsLagKnown(t *testing.T) {
+	const stream = record.StreamID("s")
+	src := newFakeSource(stream)
+	src.hasLag = true
+	src.lag = 0
+
+	var buf bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	p := New(src, newFakeSink(), newTracker(t), log)
+	p.LogStats("sigusr1")
+
+	out := buf.String()
+	if !strings.Contains(out, "lag_bytes=0") || !strings.Contains(out, "lag_known=true") {
+		t.Fatalf("心跳应同时包含 lag_bytes=0 与 lag_known=true：%s", out)
+	}
+
+	// 不可信时：lag_bytes=-1、lag_known=false，不能伪装成 0。
+	src.mu.Lock()
+	src.hasLag = false
+	src.mu.Unlock()
+	buf.Reset()
+	p.LogStats("sigusr1")
+	out = buf.String()
+	if !strings.Contains(out, "lag_bytes=-1") || !strings.Contains(out, "lag_known=false") {
+		t.Fatalf("未知 lag 应输出 lag_bytes=-1 与 lag_known=false：%s", out)
 	}
 }

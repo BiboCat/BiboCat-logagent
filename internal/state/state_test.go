@@ -181,3 +181,33 @@ func TestPositionUnchangedOnRejectedGap(t *testing.T) {
 // 确保 source.Cursor 的用法与 Position 一致（编译期约束）。
 var _ = source.Cursor("")
 var _ = time.Time{}
+
+func TestResetToPersistsNonEmptyStartCursor(t *testing.T) {
+	tr := newTracker(t)
+	ctx := context.Background()
+	stream := record.StreamID("s1")
+
+	if err := tr.Acknowledge(ctx, Batch{Stream: stream, Epoch: 0, From: "", To: "old-cursor", Offset: 10}); err != nil {
+		t.Fatalf("Acknowledge: %v", err)
+	}
+	if err := tr.ResetTo(ctx, stream, "new-epoch-start", 0, "rotation"); err != nil {
+		t.Fatalf("ResetTo: %v", err)
+	}
+	p, ok := tr.Position(stream)
+	if !ok {
+		t.Fatal("ResetTo 后流应仍然存在")
+	}
+	if p.Epoch != 1 || p.Cursor != "new-epoch-start" || p.Offset != 0 {
+		t.Fatalf("ResetTo 位置错误：%+v", p)
+	}
+	// 新 epoch 的 Acknowledge 必须能从这个非空起始 cursor 继续。
+	if err := tr.Acknowledge(ctx, Batch{
+		Stream: stream, Epoch: 1, From: "new-epoch-start", To: "new-cursor", Offset: 5,
+	}); err != nil {
+		t.Fatalf("Acknowledge after ResetTo: %v", err)
+	}
+	p, _ = tr.Position(stream)
+	if p.Cursor != "new-cursor" || p.Epoch != 1 {
+		t.Fatalf("ResetTo 后 Acknowledge 位置错误：%+v", p)
+	}
+}

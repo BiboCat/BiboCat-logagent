@@ -25,6 +25,7 @@ func TestExitCode(t *testing.T) {
 		{"wrapped canceled", fmt.Errorf("run: %w", context.Canceled), 0},
 		{"source gone", fmt.Errorf("pipeline: %w", source.ErrSourceGone), 3},
 		{"line too long", fmt.Errorf("pipeline: %w", source.ErrLineTooLong), 1},
+		{"handoff lost", fmt.Errorf("pipeline: %w", source.ErrHandoffLost), 1},
 		{"sink retryable", &pipeline.SinkWriteError{Failure: sink.Retryable, Err: errors.New("x")}, 2},
 		{"sink backoff", &pipeline.SinkWriteError{Failure: sink.Backoff, Err: errors.New("x")}, 2},
 		{"sink permanent", &pipeline.SinkWriteError{Failure: sink.Permanent, Err: errors.New("x")}, 1},

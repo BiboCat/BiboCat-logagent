@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -146,5 +147,19 @@ func TestValidateFillsInstanceID(t *testing.T) {
 	}
 	if c.InstanceID == "" {
 		t.Fatal("instance_id 应被自动填充")
+	}
+}
+
+// TestLoadRejectsMultipleSources 锁定 v0.1.3 的启动/检查契约：
+// “当前版本只支持 1 个源”必须由配置校验统一执行，--check 与正常启动
+// 共用同一条路径，不能出现检查通过、启动拒绝。
+func TestLoadRejectsMultipleSources(t *testing.T) {
+	const multi = `{"instance_id":"web-01","state_dir":"/tmp/s","sources":[{"path":"/a.log"},{"path":"/b.log"}],"sink":{"type":"stdout"}}`
+	_, err := Load(writeTemp(t, []byte(multi)))
+	if !errors.Is(err, ErrInvalid) {
+		t.Fatalf("多源配置应返回 ErrInvalid，实际 %v", err)
+	}
+	if !strings.Contains(err.Error(), "sources") {
+		t.Fatalf("错误信息应定位到 sources 字段，实际 %v", err)
 	}
 }

@@ -1161,3 +1161,174 @@ func TestReopenFailureKeepsPendingQueue(t *testing.T) {
 		t.Fatalf("重试成功后 pending 队列丢失：len=%d", pendingAfterRetry)
 	}
 }
+
+// TestLagIncludesCurrentAndAllPinnedFiles 锁定 v0.1.3 lag 计算范围：
+// 当前 fd 的剩余字节 + 所有已 pin 的轮转文件；A 已读空、B 尚未读时
+// lag 不能丢掉 B。
+func TestLagIncludesCurrentAndAllPinnedFiles(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "app.log")
+	writeFile(t, path, "a1\n")
+
+	s, err := New("inst", path, 5*time.Millisecond, 1024, 1<<20,
+		WithDrainWindow(30*time.Millisecond)) // 6 次轮询
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	if err := s.Resume(""); err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	if data, _, err := s.Next(context.Background()); err != nil || string(data) != "a1\n" {
+		t.Fatalf("读 A 第一条失败：data=%q err=%v", data, err)
+	}
+
+	// A 里再生成一条未读数据，然后轮转到 B。
+	oldF, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatalf("open A: %v", err)
+	}
+	if _, err := oldF.WriteString("a2\n"); err != nil {
+		t.Fatalf("append A: %v", err)
+	}
+	_ = oldF.Close()
+	if err := os.Rename(path, path+".1"); err != nil {
+		t.Fatalf("rename A: %v", err)
+	}
+	writeFile(t, path, "b1\n")
+
+	s.mu.Lock()
+	err = s.checkLocked()
+	s.mu.Unlock()
+	if err != nil {
+		t.Fatalf("checkLocked pin B: %v", err)
+	}
+	// A 剩余 3 + B 3。
+	if lag, ok := s.LagBytes(); !ok || lag != 6 {
+		t.Fatalf("A→B 后 lag = %d/%v，期望 6/true（A 剩余 3 + B 3）", lag, ok)
+	}
+
+	// 还没读 A 剩余内容时再发生 B→C，两个 pinned 文件都要计入。
+	if err := os.Rename(path, path+".2"); err != nil {
+		t.Fatalf("rename B: %v", err)
+	}
+	writeFile(t, path, "c1\nc2\n") // 6 字节
+	s.mu.Lock()
+	err = s.checkLocked()
+	s.mu.Unlock()
+	if err != nil {
+		t.Fatalf("checkLocked pin C: %v", err)
+	}
+	if lag, ok := s.LagBytes(); !ok || lag != 12 {
+		t.Fatalf("A→B→C 后 lag = %d/%v，期望 12/true（A 3 + B 3 + C 6）", lag, ok)
+	}
+
+	// 把 A 剩余的一条读走，B、C 仍未读。
+	data, _, err := s.Next(context.Background())
+	if err != nil || string(data) != "a2\n" {
+		t.Fatalf("读 A 剩余数据失败：data=%q err=%v", data, err)
+	}
+	if lag, ok := s.LagBytes(); !ok || lag != 9 {
+		t.Fatalf("读完 A 后 lag = %d/%v，期望 9/true（B 3 + C 6）", lag, ok)
+	}
+
+	// A 排空后切换并 Resume 到 B，此时 B 尚未读；lag 必须仍包含 B+C。
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if _, _, err := s.Next(ctx); !errors.Is(err, source.ErrReset) {
+		t.Fatalf("等待 A 排空应返回 ErrReset，实际 %v", err)
+	}
+	if lag, ok := s.LagBytes(); !ok || lag != 9 {
+		t.Fatalf("切换到 B 后 lag = %d/%v，期望 9/true（B 未读 + C 未读）", lag, ok)
+	}
+	if err := s.Resume(""); err != nil {
+		t.Fatalf("Resume B: %v", err)
+	}
+	if lag, ok := s.LagBytes(); !ok || lag != 9 {
+		t.Fatalf("Resume 到 B 后 lag = %d/%v，期望 9/true（B 未读 + C 未读）", lag, ok)
+	}
+	data, _, err = s.Next(context.Background())
+	if err != nil || string(data) != "b1\n" {
+		t.Fatalf("读 B 失败：data=%q err=%v", data, err)
+	}
+	if lag, ok := s.LagBytes(); !ok || lag != 6 {
+		t.Fatalf("读完 B 后 lag = %d/%v，期望 6/true（只剩 C）", lag, ok)
+	}
+}
+
+// TestSourceGoneNotDoubleCountedAcrossPinnedSwitch 锁定 plan 第 6 条：
+// 路径消失后切换到 pinned 文件，路径仍然不存在时不能再次计入 source_gone。
+func TestSourceGoneNotDoubleCountedAcrossPinnedSwitch(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "app.log")
+	writeFile(t, path, "a1\n")
+
+	s, err := New("inst", path, 5*time.Millisecond, 1024, 1<<20,
+		WithDrainWindow(20*time.Millisecond))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	if err := s.Resume(""); err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	if _, _, err := s.Next(context.Background()); err != nil {
+		t.Fatalf("Next: %v", err)
+	}
+
+	if err := os.Rename(path, path+".1"); err != nil {
+		t.Fatalf("rename A: %v", err)
+	}
+	writeFile(t, path, "b1\n")
+	s.mu.Lock()
+	err = s.checkLocked()
+	s.mu.Unlock()
+	if err != nil {
+		t.Fatalf("checkLocked pin B: %v", err)
+	}
+
+	// 路径消失；旧 A 还在排空，B 仍在 pending。
+	if err := os.Remove(path); err != nil {
+		t.Fatalf("remove path: %v", err)
+	}
+	s.mu.Lock()
+	err = s.checkLocked()
+	s.mu.Unlock()
+	if err != nil {
+		t.Fatalf("checkLocked gone: %v", err)
+	}
+	if _, g := s.Counters(); g != 1 {
+		t.Fatalf("首次路径消失后 source_gone = %d，期望 1", g)
+	}
+	if _, ok := s.LagBytes(); ok {
+		t.Fatal("路径消失后 lag 应为 unknown")
+	}
+
+	// A 排空后切到 B；路径仍然不存在。
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if _, _, err := s.Next(ctx); !errors.Is(err, source.ErrReset) {
+		t.Fatalf("等待 A 排空应返回 ErrReset，实际 %v", err)
+	}
+	if _, ok := s.LagBytes(); ok {
+		t.Fatal("切换到 pinned 文件但路径仍不存在时 lag 应为 unknown")
+	}
+	if err := s.Resume(""); err != nil {
+		t.Fatalf("Resume B: %v", err)
+	}
+
+	// 先把 pinned B 里已有的一条读出来，再等待；下一次 Next 会再次
+	// 触发 checkLocked，同一次持续消失不能重复计数。
+	data, _, err := s.Next(context.Background())
+	if err != nil || string(data) != "b1\n" {
+		t.Fatalf("路径消失后仍应能从 pinned B 读出数据：data=%q err=%v", data, err)
+	}
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel2()
+	if _, _, err := s.Next(ctx2); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("路径仍不存在时应等待到超时，实际 %v", err)
+	}
+	if _, g := s.Counters(); g != 1 {
+		t.Fatalf("切换 pinned 文件后 source_gone 重复计数：%d，期望 1", g)
+	}
+}
