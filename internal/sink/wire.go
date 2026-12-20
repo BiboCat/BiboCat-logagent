@@ -14,7 +14,7 @@ import (
 // encoding/json 会把它编码成 base64。落盘产物将无法被 grep、无法被
 // Python 校验脚本直接读。这里显式转成字符串。
 //
-// UTF-8 约定（v0.1.1）：
+// UTF-8 约定：
 //   - Data 是合法 UTF-8 时，原样放在 data；
 //   - Data 含非法字节时，data 置空，原始字节放进 data_b64。
 //

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -42,7 +43,7 @@ func (s *helperSource) Next(ctx context.Context) ([]byte, source.Cursor, error) 
 	case "source":
 		fmt.Fprintln(os.Stdout, "BLOCKED")
 		select {} // 故意忽略 ctx，验证看门狗不依赖业务 goroutine 响应取消
-	case "sink-write":
+	case "sink-write", "retry":
 		return []byte("hello\n"), "c1", nil
 	default:
 		<-ctx.Done()
@@ -60,6 +61,9 @@ func (s *helperSink) Write(ctx context.Context, batch []record.Record) error {
 	if s.mode == "sink-write" {
 		fmt.Fprintln(os.Stdout, "BLOCKED")
 		select {} // 忽略 ctx
+	}
+	if s.mode == "retry" {
+		return &sink.SinkError{Op: "helper write", Failure: sink.Retryable, Err: errors.New("temporary")}
 	}
 	return nil
 }
@@ -102,7 +106,14 @@ func TestHelperProcess(t *testing.T) {
 	// 信号处理器与看门狗都已就绪，父进程看到这行后才会发 SIGTERM。
 	fmt.Fprintln(os.Stdout, "STARTED")
 
-	if err := runPipeline(ctx, p, sk, snapshotCh, logger); err != nil {
+	var closers []func(context.Context) error
+	if mode == "dlq-close" {
+		closers = append(closers, func(context.Context) error {
+			fmt.Fprintln(os.Stdout, "BLOCKED")
+			select {} // 模拟 DLQ Writer.Close 永久阻塞
+		})
+	}
+	if err := runPipeline(ctx, p, sk, snapshotCh, logger, closers...); err != nil {
 		os.Exit(exitCode(err))
 	}
 	os.Exit(0)
@@ -122,6 +133,7 @@ func TestShutdownBudgetSubprocess(t *testing.T) {
 		{"blocked source", "source", "BLOCKED", true},
 		{"blocked sink write", "sink-write", "BLOCKED", true},
 		{"blocked sink close", "sink-close", "STARTED", true},
+		{"blocked dlq close", "dlq-close", "STARTED", true},
 	}
 
 	for _, tc := range cases {
@@ -201,5 +213,66 @@ func TestShutdownBudgetSubprocess(t *testing.T) {
 					shutdownTimeout+3*time.Second, stderr.String())
 			}
 		})
+	}
+}
+
+// TestRetryableDoesNotExitBeforeSIGTERM 锁定 v0.2.1 的退出码语义：
+// sink 的 Retryable 失败在进程内重试，不再以退出码 2 退出；收到 SIGTERM
+// 后取消等待并以 0 正常退出。
+func TestRetryableDoesNotExitBeforeSIGTERM(t *testing.T) {
+	cmd := exec.Command(os.Args[0], "-test.run=^TestHelperProcess$")
+	cmd.Env = append(os.Environ(), "LOGAGENT_HELPER_MODE=retry")
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatalf("StdoutPipe: %v", err)
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("启动子进程: %v", err)
+	}
+
+	ready := make(chan struct{})
+	go func() {
+		sc := bufio.NewScanner(stdout)
+		for sc.Scan() {
+			if sc.Text() == "STARTED" {
+				close(ready)
+				return
+			}
+		}
+	}()
+	waitCh := make(chan error, 1)
+	go func() { waitCh <- cmd.Wait() }()
+
+	select {
+	case <-ready:
+	case <-time.After(3 * time.Second):
+		_ = cmd.Process.Kill()
+		<-waitCh
+		t.Fatalf("子进程未启动；stderr=%s", stderr.String())
+	}
+
+	// 持续 Retryable 时进程必须保持运行，而不是以退出码 2 退出。
+	select {
+	case err := <-waitCh:
+		t.Fatalf("sink Retryable 不应导致进程退出：%v；stderr=%s", err, stderr.String())
+	case <-time.After(400 * time.Millisecond):
+	}
+
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		_ = cmd.Process.Kill()
+		<-waitCh
+		t.Fatalf("发送 SIGTERM: %v", err)
+	}
+	select {
+	case err := <-waitCh:
+		if err != nil {
+			t.Fatalf("SIGTERM 取消重试等待后应以 0 退出，实际 %v；stderr=%s", err, stderr.String())
+		}
+	case <-time.After(2 * time.Second):
+		_ = cmd.Process.Kill()
+		<-waitCh
+		t.Fatal("SIGTERM 后未及时退出")
 	}
 }

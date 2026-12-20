@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"logagent/internal/config"
+	"logagent/internal/dlq"
 	"logagent/internal/pipeline"
 	"logagent/internal/sink"
 	sinkfile "logagent/internal/sink/file"
@@ -46,9 +47,10 @@ func main() {
 
 // exitCode 把错误映射成可被 systemd 消费的语义化退出码。
 //
-//	0 正常退出（含 SIGTERM）
-//	1 永久错误（配置、超长行、sink 永久拒绝、状态损坏等）
-//	2 暂时错误（sink 可重试/要求退避），交给 systemd 重启
+//	0 正常退出（含 SIGTERM/context 取消）
+//	1 永久错误（配置、状态、超长行、交接文件丢失、DLQ 写入/fsync 失败等）
+//	2 保留语义位；当前版本不再产生：sink 的 Retryable/Backoff 在进程内
+//	  重试，不退出进程
 //	3 启动时源不存在，交给 systemd 按 StartLimitBurst 退避
 //
 // 运行中路径消失不会退出：Source 会保留旧 fd 并等待路径重现。
@@ -135,6 +137,13 @@ func run() error {
 		return err
 	}
 
+	// 正式启动在开始采集前创建/校验 <state_dir>/dlq/ 并做可写探针。
+	// --check 已经在上面返回，不会走到这里，也不会产生任何文件。
+	dlqDir, err := dlq.Prepare(cfg.StateDir)
+	if err != nil {
+		return err
+	}
+
 	sk, err := buildSink(cfg)
 	if err != nil {
 		return err
@@ -169,11 +178,17 @@ func run() error {
 		"sink_idempotency", sk.Idempotency().String(),
 		"source", string(src.ID()),
 		"state_dir", cfg.StateDir,
+		"dlq_dir", dlqDir,
 	)
 
 	p := pipeline.New(src, sk, tracker, logger)
+	dlqWriter := dlq.NewWriter(dlqDir, src.ID())
+	p.SetDLQWriter(dlqWriter)
 
-	return runPipeline(ctx, p, sk, snapshotCh, logger)
+	// DLQ Writer 的关闭纳入同一个 5 秒退出预算（看门狗独立兜底）。
+	return runPipeline(ctx, p, sk, snapshotCh, logger, func(context.Context) error {
+		return dlqWriter.Close()
+	})
 }
 
 // runPipeline 是装配完成后的主循环：运行、join 后台循环、关闭 sink。
@@ -186,6 +201,7 @@ func runPipeline(
 	sk sink.Sink,
 	snapshotCh <-chan os.Signal,
 	logger *slog.Logger,
+	closers ...func(context.Context) error,
 ) error {
 	// SIGUSR1：输出一行与心跳同格式的即时快照，便于不重启排查。
 	snapshotLoop := startSignalLoop(ctx, snapshotCh, func() {
@@ -205,6 +221,14 @@ func runPipeline(
 	defer cancel()
 	if cerr := sk.Close(shutdownCtx); cerr != nil && runErr == nil {
 		runErr = cerr
+	}
+	for _, closeFn := range closers {
+		if closeFn == nil {
+			continue
+		}
+		if cerr := closeFn(shutdownCtx); cerr != nil && runErr == nil {
+			runErr = cerr
+		}
 	}
 
 	if runErr != nil && !errors.Is(runErr, context.Canceled) {

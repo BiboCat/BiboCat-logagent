@@ -4,6 +4,85 @@
 
 ---
 
+## [0.2.1] - 2026-12-19
+
+### Added
+
+- 投递端进程内重试：`Retryable` / `Backoff` 不再退出进程，不设最大重试次数，不推进
+  水位。Retryable 从约 200ms 起逐次翻倍、封顶约 30s，成功或移出永久失败记录后
+  清零；Backoff 的 `Hint > 0` 按 Hint 等待，`Hint <= 0` 回落到指数退避；等待可被
+  context 取消，不持 Pipeline/日志/sink 锁。未包装错误和未知 `Failure` 枚举值按
+  `Retryable` 处理。
+- `sink.RecordError` 可选错误类型：包含 `Op`、`Index`、`HasIndex`、`Failure`、
+  `Hint`、`Err`。索引相对本次 `Write` 收到的切片，不表示前缀已成功；`HasIndex`
+  显式表示索引是否有意义。`sink.Classify` 优先识别 `RecordError`，再识别
+  `SinkError`，未知失败按 `Retryable`。
+- 永久失败逐条隔离：合法索引只把对应记录写 DLQ；无索引、索引越界或一次多条永久
+  失败时改逐条发送；批内全部永久失败后仍对原批次批尾 ack 一次；逐条模式只作用于
+  当前逻辑批次。sink 返回错误时可能已部分写入，Pipeline 必须重发 pending 中所有
+  其余记录。
+- 新包 `internal/dlq`：DLQ 位置 `<state_dir>/dlq/<sha256(StreamID)>.jsonl`，目录
+  `0700`、文件 `0600`，`v=1` JSONL 行包含 `stream`、`key`、`record`
+  （`sink.WireRecord`，保留 `data`/`data_b64`/`width`/`read_at`）、
+  `failure=permanent`、`error`、`recorded_at`。每条记录写完并 fsync 后才计数和
+  允许跳过；首次创建文件后 fsync 父目录。
+- 启动准备：正式启动在采集前创建/校验 DLQ 目录并做可写探针（`O_EXCL`、`0600`、
+  写入、fsync 文件、fsync 目录、关闭并删除）。已存在目录须为真实目录、`0700`、
+  当前用户属主、非符号链接，否则启动失败（退出码 1），不自动 chmod；`--check` 不
+  创建目录、不打开文件、不写文件。
+- DLQ 运行期检查：已有文件 `0600`/属主/符号链接校验；失败尾行在下一次真实追加前
+  补 `
+` 并与新记录一起 fsync；追加前后按路径校验文件身份（dev/ino）和长度，
+  失败不 ack、不继续发送、退出码 1；Writer 关闭纳入 5 秒退出预算。
+- 指标：心跳与 SIGUSR1 新增 `retry_failures`、`dlq_records`，保留 `send_failures`；
+  每条 DLQ 记录至少一条 warning（stream、key、failure、最多 512 字节错误摘要，
+  不含载荷），非法索引回退另有 warning。
+- 测试：覆盖 D-01～D-20、H11（DLQ fsync 后、ack 前崩溃）和 H12（sink 成功、ack
+  前崩溃）的真实 state/DLQ 崩溃恢复，DLQ 权限/启动探针/坏尾行/运行期删除替换
+  截断/写入与 fsync 失败、重试退避与取消、逐条隔离、部分成功重发、真实进程的
+  DLQ 启动校验与 `--check` 副作用。
+
+### Changed
+
+- `Sink.Write` 契约澄清：返回 nil 表示整个传入批次已持久化；返回错误时可能已部分
+  写入，调用方必须重发所有未确认记录；同一逻辑批次允许被多次调用，且必须接受长度
+  为 1 的批次。
+- 退出码：`0` 正常退出/SIGTERM/context 取消；`1` 配置、状态、超长行、交接丢失、
+  DLQ 写/fsync 等永久错误；`2` 保留语义位，当前版本不再产生；`3` 启动时源路径
+  不存在。sink 暂时失败不再通过退出交给 systemd。
+- `dlq_records` 按成功写入并 fsync 的记录数计；`retry_failures` 按进入重试的失败
+  次数计；`send_failures` 按每次失败的 `Write` 调用计。
+- `docs/requirements.md` 只调整 FR-6/FR-7/FR-9 的规范性措辞（不写版本进度）；
+  `docs/architecture.md` 增加投递失败处理与 DLQ 章节、更新 Sink 契约与恢复分支；
+  `README.md` 更新为 v0.2.1 当前限制。`state.log` schema 仍为 1，DLQ 的 `v=1` 独立。
+- 版本号更新为 `0.2.1`（`internal/version.Version`、Makefile 默认值与 CI 构建参数）。
+
+### Upgrade notes
+
+- 从 v0.2.0 升级不需要迁移 `state.log`。首次启动会准备 `<state_dir>/dlq/`；如果
+  该目录已存在，必须满足 `0700`、当前运行用户属主、非符号链接，否则启动失败并
+  返回退出码 1，需要运维先修正权限。
+- 此前依赖退出码 2 判断 sink 暂时失败并交给 systemd 重启的部署，需要改为观察
+  `send_failures` / `retry_failures` / 心跳与日志；sink 暂时失败现在会让进程保持
+  运行并持续重试。
+- 已有 DLQ 文件在首次写入时校验 `0600`、属主与最终一级符号链接；不合规时拒绝
+  写入且不 ack。
+
+### Known limitations
+
+- 重试不设上限，也没有主动告警通道；sink 永久不可用时进程保持运行且不 ack。
+- 投递阻塞（含重试）期间不调用 `Source.Next`，源端轮转发现与源端 lag 刷新窗口会
+  延长到 sink 恢复为止；当前批次与已读出的 in-flight 字节仍不丢，但不承诺这段
+  期间的多轮轮转不丢。本版不改变源端轮转、drain、inotify 机制。
+- DLQ 只追加，不清理、不轮转、不设保留期、不提供回放工具、不加 CRC；崩溃可能
+  留下最后一行半条 JSON，解析时跳过坏行。
+- 运行中外部删除/替换/截断 DLQ 文件只在检查点被检测；检查与 ack 之间仍有并发
+  竞态，不属于支持范围。`state_dir` 本身不校验权限，`dlq/` 的 `0700` 保护以
+  `state_dir` 不被 group/other 可写为前提。
+- 多个进程共用同一个 `state_dir` 仍不受支持，DLQ 不提供进程锁；`instance_id` 变化
+  会产生新的 `StreamID` 与新的 DLQ 文件。
+- 仍不支持多源/glob/多行、HTTP sink、metrics endpoint、systemd 运维化、完整 WAL。
+
 ## [0.2.0] - 2026-12-16
 
 ### Added
@@ -12,40 +91,31 @@
   被 state cursor 越过的文件身份（`(dev, ino)`、前缀指纹、路径提示）；不保存 offset
   或 ack，不推进水位。完整快照原子替换（临时文件 + fsync + rename + 目录 fsync），
   CRC32C 校验，单日志最多 4096 条。当前文件也会记账。
-
 - 按身份查找待读文件：当前 path、上次路径提示、源目录树扫描；扫描不跟随符号链接、
   不跨文件系统、深度上限 8、最多访问 50000 个目录项，结果固定顺序；待读文件在轮到
   时按身份打开。
-
 - `source.EpochStarter` 与 `state.Tracker.ResetTo`：文件源进入新 epoch 时由
   `StartEpoch` 返回确定的非空起始 cursor，Pipeline 先 `ResetTo` 落盘再读取；`state.log`
   schema 仍为 1。`Reset` 保留给尚未支持 `EpochStarter` 的源。
-
 - Linux inotify watcher：监听源目录与当前文件，只做唤醒；初始化/监听失败回退轮询，
   `IN_Q_OVERFLOW` 触发目录树重扫，`Close` 关闭 fd 并 join 读取 goroutine。
-
 - 源端恢复测试与 kill -9 注入：覆盖 R-01～R-18 的源端场景与 H1～H10（发现前后、
   pin 前后、`StartEpoch`/`ResetTo` 前后、B 部分 ack、B 读完未切 C、B 改名、A 丢失
   但有 pending 等）；新增 inotify 失败回退、溢出重扫、关闭 join 与空状态/交接日志
   重放测试。
-
 - `make chaos-full`：轮转 + kill -9 + SIGUSR1 + SIGTERM 的组合场景。
 
 ### Changed
 
 - drain 窗口按真实经过时间判断 `drain_window_ms`，不再按检查次数判断；inotify
   唤醒频率远高于轮询间隔时不会提前关闭旧 fd。
-
 - 恢复分支明确化：当前文件找不到但交接日志还有 pending 时，记录告警并从最早、
   可定位的 pending 继续，不按当前 path 打开更晚文件；pending 丢失、当前文件已失效
   且仍有 pending、交接日志损坏时返回 `ErrHandoffLost` 失败关闭（退出码 1）。
-
 - state cursor 为空而交接日志非空时，从最早条目保守重放且不额外自增 epoch；state
   cursor 非空、当前文件不在交接日志中时，不把它追加到列表中（兼容 v0.1.3 升级）。
-
 - `lag_bytes` 的 Source 侧统计补充交接日志里尚未打开、按路径提示 stat 的 pending；
   无法取得可信大小时仍输出 `lag_known=false`。
-
 - 删除已不再使用的 `openLocked`/`takePendingLocked` 路径，切换统一走 pending 队列与
   `StartEpoch`/`ResetTo`；旧测试仍可通过 `Resume("")` 兼容路径通过。
 
@@ -53,29 +123,23 @@
 
 - `docs/requirements.md` 在 FR-3 增加轮转交接、失败关闭、外部删除边界与事件驱动
   轮询兜底的规范性要求，不写版本进度或实现现状。
-
 - `docs/architecture.md` 补充交接日志格式与写入顺序、恢复分支、身份查找、inotify
   边界、`EpochStarter`/`ResetTo` 和新的恢复分支 R11/R12；同步更新 Source/State
   契约与并发模型说明。
-
 - `README.md` 更新为 v0.2.0 限制：写清交接日志保证、明确不保证的边界、inotify
   回退、交接损坏失败关闭、drain 窗口、v0.2.1 投递端尚未包含，以及从 v0.1.3
   升级的影响（升级前内存 pending 不可恢复）。
-
 - `CHANGELOG.md` 增加本条目。
 
 ### Known limitations
 
 - 本版本只做源端完整轮转，不含 v0.2.1 的进程内重试与 DLQ：sink 暂时/永久失败时
   仍按原行为退出并由 systemd 重启；不会丢已确认数据，但会停流直到重启。
-
 - 仍不包含多源/glob/多流、多行、HTTP sink、systemd 运维化、metrics endpoint、
   `instance_id` 持久化、state 目录进程锁、完整 WAL/状态压实等（见计划文件的范围）。
-
 - 明确不保证的轮转边界见 README「当前版本限制」：停机期间外部删除/压缩、发现前
   就被改名/删除、移出源目录树、就地截断/改写、unlink 后进程重启、事件队列溢出
   期间出现又消失的文件。
-
 - 从 v0.1.3 升级时，升级前只在内存中、尚未写入交接日志的 pending 文件无法恢复；
   升级后新发现的文件才受交接日志保护。`state.log` schema 不变，无需迁移。
 

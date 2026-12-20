@@ -48,7 +48,7 @@ jobs:
           cache: false
 
       - name: build agent
-        run: go build -trimpath -ldflags "-s -w -X logagent/internal/version.Version=0.2.0" -o bin/logagent ./cmd/logagent
+        run: go build -trimpath -ldflags "-s -w -X logagent/internal/version.Version=0.2.1" -o bin/logagent ./cmd/logagent
 
       - name: chaos (rotation + kill -9 + SIGUSR1 + SIGTERM)
         run: |

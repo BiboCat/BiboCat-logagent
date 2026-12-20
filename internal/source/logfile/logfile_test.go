@@ -397,7 +397,7 @@ func TestRenameDrainsOldFD(t *testing.T) {
 		t.Fatalf("旧 fd 后续写入不能丢，得到 data=%q err=%v", data, err)
 	}
 
-	// 连续 drainPolls 次没有新字节后，才允许切换。
+	// 连续一个 drain 窗口没有新字节后，才允许切换。
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
 	for {
@@ -886,7 +886,7 @@ func TestLagBytesAndCountersFollowCurrentPath(t *testing.T) {
 	}
 }
 
-// TestDrainWindowOption 验证配置化的 drain 窗口按轮询次数换算。
+// TestDrainWindowOption 验证配置化的 drain 窗口同时保留正确的轮询计数。
 func TestDrainWindowOption(t *testing.T) {
 	s, err := New("inst", "x.log", 100*time.Millisecond, 1024, 1024,
 		WithDrainWindow(500*time.Millisecond))
@@ -969,7 +969,7 @@ func TestDataReadResetsDrainIdlePolls(t *testing.T) {
 	writeFile(t, path, "")
 
 	s, err := New("inst", path, 5*time.Millisecond, 1024, 1<<20,
-		WithDrainWindow(100*time.Millisecond)) // drainPolls = 20
+		WithDrainWindow(100*time.Millisecond)) // 100ms / 5ms = 20 次轮询
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -1162,7 +1162,7 @@ func TestReopenFailureKeepsPendingQueue(t *testing.T) {
 	}
 }
 
-// TestLagIncludesCurrentAndAllPinnedFiles 锁定 v0.1.3 lag 计算范围：
+// TestLagIncludesCurrentAndAllPinnedFiles 锁定 lag 计算范围：
 // 当前 fd 的剩余字节 + 所有已 pin 的轮转文件；A 已读空、B 尚未读时
 // lag 不能丢掉 B。
 func TestLagIncludesCurrentAndAllPinnedFiles(t *testing.T) {

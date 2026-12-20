@@ -2,11 +2,12 @@
 //
 // 整个崩溃一致性的秘密就在 Run 里那一小段：
 //
-//	read → frame → sink.Write → state.Acknowledge
+//	read → frame → deliver（重试 / 逐条隔离 / DLQ）→ state.Acknowledge
 //
-// 顺序绝不能变。把 Acknowledge 提到 Write 之前，就是丢数据（不变量 I1）。
-// 这也是为什么 State 包刻意不提供 SetCursor 之类的方法——只要
-// "推进进度"和"sink 已确认"不共享同一个调用点，就迟早会有人写错。
+// 顺序绝不能变。把 Acknowledge 提到记录有归宿（sink 成功或永久失败已
+// fsync 进 DLQ）之前，就是丢数据（不变量 I1）。这也是为什么 State 包
+// 刻意不提供 SetCursor 之类的方法——只要"推进进度"和"记录已有归宿"
+// 不共享同一个调用点，就迟早会有人写错。
 package pipeline
 
 import (
@@ -35,6 +36,7 @@ type Pipeline struct {
 	snk sink.Sink
 	st  *state.Tracker
 	log *slog.Logger
+	dlq DLQWriter
 
 	mu                  sync.Mutex
 	stats               Stats
@@ -42,10 +44,16 @@ type Pipeline struct {
 	heartbeatInterval   time.Duration
 	resumeRetryInterval time.Duration
 
+	// retryWait 等待 Retryable/Backoff 的重试间隔。默认是响应 context 的
+	// timer；同包测试可以替换它来模拟时间，生产不暴露配置开关。
+	retryWait func(context.Context, time.Duration) error
+
 	// 测试钩子：生产路径永远为 nil。
 	testAfterStartEpoch func()
 	testAfterResetTo    func()
 	testAfterAck        func()
+	testAfterSinkWrite  func()
+	testAfterDLQWrite   func()
 }
 
 // New 创建 Pipeline。
@@ -57,13 +65,21 @@ func New(src source.Source, snk sink.Sink, st *state.Tracker, log *slog.Logger) 
 		log:                 log,
 		heartbeatInterval:   time.Minute,
 		resumeRetryInterval: defaultResumeRetryInterval,
+		retryWait:           defaultRetryWait,
 	}
 }
 
-// SinkWriteError 把 sink 失败的分类带到 main，用于退出码映射。
+// SetDLQWriter 注入 DLQ 写入器。必须在 Run 之前调用；生产由 main 注入，
+// 测试可以注入失败/阻塞的假实现。没有注入时遇到永久失败会失败关闭，
+// 不会跳过记录。
+func (p *Pipeline) SetDLQWriter(w DLQWriter) { p.dlq = w }
+
+// SinkWriteError 保留给 main 的退出码映射兼容。
 //
+// v0.2.1 起 Run 不再因 Retryable/Backoff 返回它（sink 暂时失败在进程内
+// 重试），永久失败则先写 DLQ；退出码 2 保留为语义位，当前不再产生。
 // 为什么不在 pipeline 里直接 os.Exit：pipeline 是库，退出策略属于
-// main；否则单元测试无法观察“永久失败”和“暂时失败”的区别。
+// main；否则单元测试无法观察不同失败路径的区别。
 type SinkWriteError struct {
 	Failure sink.Failure
 	Hint    time.Duration
@@ -71,9 +87,6 @@ type SinkWriteError struct {
 }
 
 func (e *SinkWriteError) Error() string {
-	if e.Failure == sink.Permanent {
-		return fmt.Sprintf("pipeline: permanent sink failure (DLQ not implemented yet): %v", e.Err)
-	}
 	return fmt.Sprintf("pipeline: sink write failed (failure=%v hint=%v): %v",
 		e.Failure, e.Hint, e.Err)
 }
@@ -230,21 +243,22 @@ func (p *Pipeline) Run(ctx context.Context) error {
 			off += uint64(f.Width)
 		}
 
-		// 【顺序不能变】先投递，成功了才推进位置（不变量 I1）。
-		if err := p.snk.Write(ctx, batch); err != nil {
-			p.addSendFailure()
-			return p.writeFailure(err)
-		}
-
-		if err := p.st.Acknowledge(ctx, state.Batch{
+		// 【顺序不能变】整批记录都有归宿（sink 成功或永久失败已持久化进
+		// DLQ）之后，才推进位置（不变量 I1）。重试、逐条隔离与 DLQ 的
+		// 细节在 deliverBatch 里，确认只发生一次。
+		ack := state.Batch{
 			Stream:  stream,
 			Epoch:   epoch,
 			From:    from,
 			To:      next,
 			Offset:  off,
 			Records: batch,
-		}); err != nil {
-			return fmt.Errorf("pipeline: acknowledge %s: %w", stream, err)
+		}
+		if err := p.deliverBatch(ctx, batch, ack); err != nil {
+			if errors.Is(err, context.Canceled) {
+				return nil
+			}
+			return err
 		}
 		p.clearInFlight(len(data))
 		p.markAck()
@@ -255,24 +269,6 @@ func (p *Pipeline) Run(ctx context.Context) error {
 		from = next
 		offset = off
 	}
-}
-
-// writeFailure 处理投递失败。
-//
-// TODO(v1)：两条都是骨架里的占位实现，但语义已经定好：
-//
-//   - Permanent（毒记录）→ 写死信队列 + 跳过 + 水位越过它。
-//     不实现 DLQ 的后果是：一条被 sink 按 schema 拒绝的记录会【永久】
-//     堵死这条流，因为不变量 I3 禁止跳过任何批次。
-//
-//   - Retryable / Backoff → 进程内按 hint 或指数退避重试，
-//     而不是靠 systemd 重启整个进程。
-//
-// 在实现之前，这里直接返回错误让上层退出并由 systemd 重启。
-// 这会让该流阻塞，但不会丢数据（I1 未被违反）——宁可停住，不可丢。
-func (p *Pipeline) writeFailure(err error) error {
-	failure, hint := sink.Classify(err)
-	return &SinkWriteError{Failure: failure, Hint: hint, Err: err}
 }
 
 // startNewEpoch 把源切到新 epoch，并先持久化新 epoch 的起始 cursor。

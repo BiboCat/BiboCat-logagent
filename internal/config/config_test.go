@@ -55,7 +55,7 @@ func TestLoadAppliesDefaults(t *testing.T) {
 	}
 }
 
-// TestLoadRequiresSinkType 锁定 v0.1.1 的行为：缺 sink.type 不再默认 stdout。
+// TestLoadRequiresSinkType 锁定行为：缺 sink.type 不再默认 stdout。
 func TestLoadRequiresSinkType(t *testing.T) {
 	const noSink = `{"instance_id":"web-01","state_dir":"/var/lib/logagent","sources":[{"path":"/var/log/app.log"}]}`
 	_, err := Load(writeTemp(t, []byte(noSink)))
@@ -150,7 +150,7 @@ func TestValidateFillsInstanceID(t *testing.T) {
 	}
 }
 
-// TestLoadRejectsMultipleSources 锁定 v0.1.3 的启动/检查契约：
+// TestLoadRejectsMultipleSources 锁定启动/检查契约：
 // “当前版本只支持 1 个源”必须由配置校验统一执行，--check 与正常启动
 // 共用同一条路径，不能出现检查通过、启动拒绝。
 func TestLoadRejectsMultipleSources(t *testing.T) {

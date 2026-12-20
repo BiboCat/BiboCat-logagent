@@ -53,8 +53,8 @@ type Record struct {
 
 	// Data 是记录内容，不含行分隔符。
 	//
-	// v0.1.1 起允许包含非法 UTF-8 字节：落盘时由 sink.WireRecord
-	// 用 data_b64 保留原始字节，绝不再静默替换成 U+FFFD。
+	// 允许包含非法 UTF-8 字节：落盘时由 sink.WireRecord 用 data_b64
+	// 保留原始字节，绝不静默替换成 U+FFFD。
 	Data []byte `json:"data"`
 
 	// ReadAt 是 agent 读到它的时刻，不是日志行里的业务时间。

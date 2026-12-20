@@ -236,33 +236,44 @@ func TestRunSinkTemporaryErrorDoesNotAck(t *testing.T) {
 	tr := newTracker(t)
 
 	p := New(src, snk, tr, testLogger())
-	err := p.Run(context.Background())
-	if err == nil {
-		t.Fatal("sink 失败时 Run 应返回错误")
+	ctx, cancel := context.WithCancel(context.Background())
+	// Retryable 不再退出进程：第一次重试等待时取消，验证不 acks、不写 DLQ。
+	p.retryWait = func(wctx context.Context, _ time.Duration) error {
+		cancel()
+		return wctx.Err()
 	}
-	var swe *SinkWriteError
-	if !errors.As(err, &swe) || swe.Failure != sink.Retryable {
-		t.Fatalf("期望可重试的 SinkWriteError，实际 %v", err)
+	if err := p.Run(ctx); err != nil {
+		t.Fatalf("取消导致的停止应正常返回，实际 %v", err)
 	}
 	if _, ok := tr.Position(stream); ok {
 		t.Fatal("sink 失败时绝不能推进持久位置")
 	}
-	if st := p.Snapshot(); st.SendFailures != 1 {
-		t.Fatalf("SendFailures = %d，期望 1", st.SendFailures)
+	st := p.Snapshot()
+	if st.SendFailures != 1 || st.RetryFailures != 1 || st.DLQRecords != 0 {
+		t.Fatalf("统计错误：%+v", st)
 	}
 }
 
-func TestRunSinkPermanentError(t *testing.T) {
+func TestRunSinkPermanentErrorWithoutDLQFailsClosed(t *testing.T) {
 	const stream = record.StreamID("s")
 	src := newFakeSource(stream, fakeStep{data: []byte("a\n"), cur: "c1"})
 	snk := newFakeSink()
 	snk.err = &sink.SinkError{Op: "test", Failure: sink.Permanent, Err: errors.New("bad record")}
 	tr := newTracker(t)
 
+	// 没有 DLQ Writer 时不能静默跳过永久失败：失败关闭，不 ack。
 	err := New(src, snk, tr, testLogger()).Run(context.Background())
-	var swe *SinkWriteError
-	if !errors.As(err, &swe) || swe.Failure != sink.Permanent {
-		t.Fatalf("期望 Permanent SinkWriteError，实际 %v", err)
+	if err == nil {
+		t.Fatal("没有 DLQ Writer 时永久失败必须返回错误")
+	}
+	if _, ok := tr.Position(stream); ok {
+		t.Fatal("永久失败未进 DLQ 时绝不能推进持久位置")
+	}
+	if len(snk.batches) != 1 {
+		t.Fatalf("批次只剩一条时不得再逐条重发，实际 %d 次调用", len(snk.batches))
+	}
+	if st := New(src, snk, tr, testLogger()).Snapshot(); st.SendFailures != 0 {
+		t.Fatalf("新 Pipeline 的计数器不应被污染：%+v", st)
 	}
 }
 

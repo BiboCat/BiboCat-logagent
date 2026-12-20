@@ -2,7 +2,7 @@
 
 | 项    | 值                      |
 | ---- | ---------------------- |
-| 文档版本 | v0.2                   |
+| 文档版本 | v0.2.1                 |
 | 职责   | **只回答：怎么做到的，以及为什么这么选** |
 | 读者   | 实现者、贡献者                |
 
@@ -12,17 +12,17 @@
 | -------- | ---------------------------------- |
 | 术语定义     | [README#术语](../README.md#术语)       |
 | 系统必须满足什么 | [requirements.md](requirements.md) |
-| 进度与路线图   | [README](../README.md) 当前状态与里程碑    |
+| 版本限制与已知边界 | [README](../README.md) 当前版本限制    |
 
 ---
 
 ## 1. 分层与依赖方向
 
 ```
-         cmd/logagent          （main：读配置、装配、信号）
+         cmd/logagent          （main：读配置、装配、信号、注入 DLQ Writer）
                 │
                 ▼
-         internal/pipeline     （唯一的编排者：串起 源→切分→投递→确认）
+         internal/pipeline     （唯一的编排者：串起 源→切分→投递/重试/DLQ→确认）
         ╱        │        ╲
        ▼         ▼         ▼
   internal/   internal/  internal/
@@ -36,6 +36,9 @@
          internal/config
 ```
 
+投递端另有 `internal/dlq`：它实现 `pipeline` 定义的 `DLQWriter` 接口，由
+`cmd/logagent` 注入；只依赖 `record` / `sink` / `durable`。
+
 **依赖规则（必须遵守）**：
 
 | 规则                                         | 原因                  |
@@ -44,10 +47,11 @@
 | `source`、`sink`、`state` 互相**不依赖**          | 三者可独立替换、独立测试        |
 | 只有 `pipeline` 认识三者                         | 编排逻辑集中在一处，改流程只改一个文件 |
 | 具体实现（`source/logfile`、`sink/file`）只依赖对应接口包 | 加一个新源/新 sink 不触碰内核  |
+| `internal/dlq` 只依赖 `record` / `sink` / `durable`，不依赖 `pipeline`；`pipeline` 只通过自己定义的 `DLQWriter` 接口调用，具体 Writer 由 `cmd/logagent` 注入 | DLQ 可独立测试，投递失败处理不绑定具体落盘实现 |
 | `record` 绝不知道 inode、路径、文件格式                | 它是纯数据单元             |
 
 **关键约束：内核只认识「不透明游标 + 字节流」**，不认识 inode / offset / 路径。
-这是 D3 的落地方式：v0/v1 只有 file 一个源，但接口按 journald（cursor）、容器 CRI、
+这是 D3 的落地方式：当前版本只有 file 一个源，但接口按 journald（cursor）、容器 CRI、
 push→WAL 三种未来形态设计过，三者都能装进来。
 
 ---
@@ -58,7 +62,7 @@ push→WAL 三种未来形态设计过，三者都能装进来。
 
 | 编号     | 不变量                                          | 违反后果        | 守护测试                                                                    |
 | ------ | -------------------------------------------- | ----------- | ----------------------------------------------------------------------- |
-| **I1** | 持久化进度**只能**在 sink 返回成功之后推进                   | 丢数据         | `state_test.go`（`ErrGap` 拒绝推进）                                          |
+| **I1** | 持久化进度**只能**在记录已有归宿之后推进：整批 sink 成功，或永久失败记录已 fsync 进 DLQ 且批次内其余记录都已成功；DLQ 写成功本身不等于水位立即前进 | 丢数据         | `state_test.go`（`ErrGap` 拒绝推进）、`pipeline/delivery_test.go`  |
 | **I2** | WAL 回收**只能**跟随确认水位，绝不能跟随读取水位                 | 丢数据         | —                                                                       |
 | **I3** | 每个流的持久化进度必须**单调递增且连续**；跳过一批即视为丢数据，必须报错而非静默接受 | 静默丢数据       | `state_test.go`（`TestAcknowledgeRejectsGap`）                            |
 | **I4** | 持久化进度必须**落在记录边界上**                           | 恢复时产出被截断的记录 | `logfile_test.go`（`TestNextOnlyReturnsCompleteRecords`）、`frame_test.go` |
@@ -69,7 +73,8 @@ push→WAL 三种未来形态设计过，三者都能装进来。
 重发 → 被 sink 幂等吃掉。**宁可重，不可丢**，这是全局默认取值（D7）。
 
 **I3 为什么是"必修项"的来源**：确认水位不允许跳批，所以一条被 sink 永久拒绝的记录
-会堵死整条流。唯一的合法出口是 DLQ——写 DLQ 之后水位才被允许越过它（FR-7）。
+会堵死整条流。唯一的合法出口是 DLQ——记录完整写入 DLQ 并 fsync 之后，才允许在
+整批其余记录都有归宿时把水位越过它（FR-6 / FR-7）。
 
 ---
 
@@ -128,11 +133,51 @@ type Sink interface {
 }
 ```
 
-**三条契约**（每条都是踩过坑的）：
+失败分类可以通过两种可选错误带上来：
 
-1. **`Write` 返回 `nil` 表示「这批已持久化」**。只有 `nil` 才能让确认水位前进（I1）。
-2. **批次是原子单位**：要么全部成功，要么整体返回错误由内核整批重试。不支持「部分成功」——那会让确认水位无法单调推进，并且需要记录「第 3/7/9 条没成功」这种状态，会毁掉恢复逻辑的简洁性。（除非 sink 原生支持逐条 ack。）
-3. **实现必须幂等或能容忍重试**：内核可能因崩溃恢复而重发已成功的批次。
+```go
+type SinkError struct {       // 整批失败
+    Op      string
+    Failure Failure
+    Hint    time.Duration
+    Err     error
+}
+
+type RecordError struct {     // 整批失败的同时指出一条永久失败记录
+    Op       string
+    Index    int        // 本次 Write 收到切片内的 0 基索引
+    HasIndex bool       // Index 是否有意义
+    Failure  Failure
+    Hint     time.Duration
+    Err      error
+}
+```
+
+**`Write` 契约**：
+
+1. **返回 `nil` 表示整个传入批次已持久化**。只有全部记录都有归宿（本批成功，或
+   永久失败记录已 fsync 进 DLQ）才能确认水位（I1）。
+2. **返回错误时，这批可能已经写入任意一部分记录**。调用方不能假设索引之前的前缀
+   已经成功，必须重发 pending 中所有未确认记录；允许因此产生重复，由幂等键消除。
+   不能因部分成功提前确认。
+3. 批次仍是成功单位，但为了定位永久失败，调用方可以对同一个逻辑批次多次调用
+   `Write`，也可能改为逐条发送。实现必须接受长度为 1 的批次，并允许同一个逻辑
+   批次被调用多次。
+4. 一次 `Write` 最多通过一个 `RecordError` 报告一条永久失败。只有确认本次只有一条
+   时才能带索引；发现多条或无法确定数量时返回 `HasIndex == false` 的 `Permanent`
+   错误，由调用方逐条定位。`Index` 只指出那条永久失败记录，**不表示它之前的记录
+   已经成功**；索引始终相对本次传入的切片。
+5. `HasIndex` 显式表示索引是否有意义；`HasIndex == false` 是合法的无可靠索引降级，
+   不告警。`HasIndex == true` 但索引为负或越界属于 Sink 实现错误，调用方必须记
+   warning 后逐条定位，不能据此删除任何记录。
+6. 只有 `Failure == Permanent` 才使用索引；`Retryable` / `Backoff` 即使带了索引也
+   忽略索引，重试当前待发送记录，不写 DLQ。
+7. 批次只剩一条记录时，索引缺失或非法不再有歧义，直接按这一条的失败分类处理，
+   避免“非法索引 → 逐条 → 还是非法索引”的死循环。
+8. `RecordError` 与 `SinkError` 嵌套时，只要 `errors.As` 能找到 `RecordError`，就以
+   它的 `Failure` / `Hint` / `HasIndex` / `Index` 为准。`Classify` 先识别 `RecordError`，
+   再识别 `SinkError`；未知错误和未知 `Failure` 枚举值一律按 `Retryable` 处理。
+9. 实现必须幂等或能容忍重试：核心可能因为崩溃恢复而重发已成功的批次。
 
 **内核不实现去重**（D4）。内核只保证 P1（至少一次）和 P2（键稳定）。去重是 sink 的契约。
 
@@ -340,8 +385,13 @@ fd。身份检查是“一次 open + fstat + 同一 fd 读前缀”，读后还�
 
 Source 不知道 ack 是否发生，Pipeline 也不解析文件；把 lag 拆成这两部分，
 才能让 sink 阻塞时在途批次仍计入 lag，同时不把 `Cursor` 语义泄漏进内核。
-任一部分无法取得可信值（路径消失、fd 不可 stat 等）时，心跳输出
-`lag_known=false`、`lag_bytes=-1`，不使用 0 冒充未知。
+Retryable / Backoff 重试、逐条隔离和 DLQ 写入期间都不 ack，已读出未确认的
+in-flight 字节继续计入 lag，不能归零。任一部分无法取得可信值（路径消失、
+fd 不可 stat 等）时，心跳输出 `lag_known=false`、`lag_bytes=-1`，不使用 0 冒充未知。
+
+源端侧的 lag 只在 `Next` / 路径检查时刷新；投递重试期间不调用 `Next`，所以
+源端 lag 可能停在旧值。运维通过 `send_failures`、`retry_failures`、心跳和日志
+观察投递阻塞。
 
 ### 5.6 发现延迟与模型边界
 
@@ -357,6 +407,11 @@ Source 不知道 ack 是否发生，Pipeline 也不解析文件；把 lag 拆成
   的保证范围；文件被移出源路径所在目录树、就地截断/改写导致身份不匹配，也
   不在完整恢复保证内。
 - 交接日志损坏或 required pending 无法定位时失败关闭，不静默重建。
+- **投递阻塞期间源端不发现轮转**：轮转发现与交接登记只在 `Next` 调用时发生；
+  sink 重试（以及任何投递阻塞）期间不调用 `Next`，期间发生的多轮轮转可能跳过
+  未登记的中间文件，源端 lag 也不会刷新。该窗口在 v0.2.0 的源端实现中已经存在，
+  v0.2.1 的无限重试会把窗口延长到 sink 恢复为止；本版不修复该窗口，也不承诺
+  这段期间的多轮轮转不丢，当前批次和已读出的 in-flight 字节仍按本版规则保证不丢。
 - `.gz` 归档文件不读取；只跟随路径处能被身份校验定位的文件。
 - 多行日志按行切分。
 - inode 复用防御依赖 `(dev, ino)` 与前缀指纹，不使用 `btime`。
@@ -382,6 +437,7 @@ Source 不知道 ack 是否发生，Pipeline 也不解析文件；把 lag 拆成
 | --------------------------- | ------------------------------------- |
 | `<state_dir>/state.log` | 进度记录，append-only，权限 `0600` |
 | `<state_dir>/handoff/<sha256(StreamID)>.json` | 轮转交接日志：已发现但未证明被 cursor 越过的文件身份，快照替换，权限 `0600` |
+| `<state_dir>/dlq/<sha256(StreamID)>.jsonl` | 死信队列：永久失败记录，append-only，权限 `0600`；目录 `0700`，由启动准备校验 |
 
 交接日志是一个完整 JSON 快照（不是 append-only）：`v`、`stream`、`crc`、
 `entries`。`entries` 按发现顺序排列，每条只含 `dev`、`ino`、`id_ok`、`path`、
@@ -437,7 +493,167 @@ sink.Write(batch) 返回 nil
 
 ---
 
-## 7. 崩溃恢复分支
+## 7. 投递失败处理与 DLQ
+
+### 7.1 重试循环与失败分类
+
+sink 失败只分三类：
+
+| 分类 | 含义 | 处理 |
+| --- | --- | --- |
+| `Retryable` | 暂时性失败（连接重置、5xx、超时） | 退避后重试当前待发送记录，不推进水位 |
+| `Backoff` | 下游要求放慢（429 + Retry-After 类提示） | `Hint > 0` 时等待 `Hint` 后重试当前记录；`Hint <= 0` 按 Retryable 处理 |
+| `Permanent` | 记录本身永远无法成功（schema 拒绝等） | 定位记录 → 写 DLQ 并 fsync → 跳过它 → 继续其余记录 |
+
+- 未包装、无法分类的错误和未知 `Failure` 枚举值一律按 `Retryable` 处理，不直接
+  写入 DLQ。
+- `Retryable` / `Backoff` 不设最大重试次数，不推进水位、不退出进程；等待必须响应
+  context 取消。取消优先于失败分类：`ctx` 已取消或错误是 `context.Canceled` 时，
+  不把这次 `Write` 的结果当作 Permanent 写入 DLQ。
+- `Retryable` 的指数退避：初始约 200ms，每次连续失败翻倍，封顶约 30s；成功一次
+  或把一条永久失败移出 pending 后清零；不引入 jitter。参数是内部常量，不新增
+  配置项；测试通过可注入的等待函数模拟时间，生产路径用响应 context 的 timer。
+- 等待期间不持有 Pipeline 状态锁、日志锁或 sink 锁；心跳、`Snapshot` 和 SIGTERM
+  看门狗仍能工作。
+- `context.Canceled`、SIGTERM 属于生命周期，不是 sink 失败分类，按正常退出处理。
+- 投递调用和重试等待期间不调用 `Source.Next`；源端轮转发现与 lag 刷新只在
+  `Next` / 路径检查时发生，窗口边界见 §5.6。
+
+### 7.2 永久失败、索引与逐条隔离
+
+Pipeline 对一个逻辑批次 `batch` 的处理：
+
+1. 整批调用 `snk.Write(ctx, pending)`。返回 `nil` → 整个批次已有归宿，对原批次
+   批尾 `Acknowledge` 一次。
+2. 返回 `Retryable` / `Backoff` → 计数后等待并重试当前 pending。
+3. 返回 `Permanent`：
+   - 批次只剩一条：索引缺失或非法不再有歧义，直接按这一条的分类处理
+     （Permanent → DLQ；Retryable / Backoff → 重试）。`HasIndex == true` 但索引
+     非法仍然告警。
+   - `RecordError` 带 `HasIndex == true` 且 `0 <= Index < len(pending)`：只把
+     `pending[Index]` 写 DLQ 并 fsync，从 pending 移除，然后重发 pending 中**所有
+     其他记录**（包括索引之前的记录）。索引只指出永久失败记录，不表示前缀成功。
+   - `HasIndex == false`、不是 `RecordError`、或索引越界：改为按原顺序逐条发送
+     当前 pending 来定位永久失败。`HasIndex == false` 是合法降级，不告警；
+     `HasIndex == true` 但索引为负/越界必须记 warning（包含 sink、索引、当前批
+     大小、错误信息），然后降级，不能 panic、删错记录或把整批写 DLQ。
+4. 逐条模式的作用域是当前逻辑批次：单条成功 → 移除并继续下一条；单条
+   Retryable / Backoff → 重试这一条；单条 Permanent → 写 DLQ、fsync、移除并继续；
+   进入逐条模式后当前批次不再切回整批，下一个逻辑批次重新从整批 `Write` 开始。
+5. DLQ 写入、文件 fsync、目录创建/fsync、运行期身份/长度检查失败：不 ack、不继续
+   发送后续记录、不推进水位，返回永久错误（退出码 1）。
+6. pending 为空（批内所有记录都已进 DLQ）时不再调用 `sink.Write`，但对原批次批尾
+   仍执行一次 `Acknowledge`。
+7. 所有剩余记录都成功送达或已 fsync 进 DLQ 之后，才对**原批次**批尾执行一次
+   `Acknowledge`；确认水位只能推进到原批次的批尾。DLQ 写成功本身不等于水位前进。
+8. 取消时：停止发起新的发送和新的 DLQ 写入，取消退避等待。已经在途的单次写若
+   成功返回，且整个逻辑批次的所有记录都已成功送达或已 fsync 进 DLQ，允许完成
+   这一次 ack；否则不 ack。已经完成 fsync 的 DLQ 记录可以保留，但不得仅因它已
+   落盘就推进水位。
+
+`Sink.Write` 返回错误时可能已经写入任意一部分记录；因此 Pipeline 必须重发 pending
+中所有其他记录，允许重发产生重复，幂等键 `record.Key.ID()` 始终不变。崩溃在
+“DLQ 已 fsync、ack 未写”之间时重启会产生 DLQ 重复；崩溃在“sink 成功、ack 未写”
+之间同样产生重复，两者都不丢原记录。
+
+### 7.3 DLQ 目录、格式与持久化
+
+**位置与权限**。`<state_dir>/dlq/<sha256(StreamID)>.jsonl`；目录 `0700`，文件
+`0600`。`state_dir` 本身不校验权限；`dlq/` 的 `0700` 保护以 `state_dir` 不被
+group/other 可写为前提，属于部署边界。
+
+**启动准备**。正式启动在开始采集前调用 `dlq.Prepare`：
+
+- 缺失时用 `durable.EnsureDir` 创建目录链并逐级 fsync；新建的最终目录显式保证
+  为 `0700`。
+- 已存在时必须校验：是目录、不是符号链接、权限恰为 `0700`、属主为当前运行用户。
+  任一不符启动失败（退出码 1），不自动 chmod。
+- 随后在目录内创建临时探针文件（`O_EXCL`、`0600`），写入少量数据、fsync 文件、
+  fsync 目录、关闭并删除；任一步失败启动失败。崩溃遗留的探针文件不当作 DLQ
+  数据，也不阻止后续启动。
+- 目录 fsync 沿用 `durable.SyncDir` 语义：`EINVAL` 按平台不支持降级为成功，其他
+  错误按启动或写入失败处理。
+- `--check` 只做配置校验，不调用这套准备逻辑，不创建/打开任何目录或文件。
+
+**行格式 v1**。每行一条 JSON，至少包含：
+
+```json
+{
+  "v": 1,
+  "stream": "file://web-01@/var/log/app/app.log",
+  "key": "sha256-hex-record-key",
+  "record": { "stream": "...", "epoch": 1, "offset": 0, "length": 10, "width": 11, "read_at": "...", "data": "..." },
+  "failure": "permanent",
+  "error": "sink: ...",
+  "recorded_at": "2026-12-19T00:00:00Z"
+}
+```
+
+`record` 使用 `sink.WireRecord`（保留 `data` / `data_b64`、`width`、`read_at`），
+`key` 是 `record.Key.ID()`，`failure` 固定为 `permanent`。DLQ 格式版本 `v=1` 与
+`state.log` 的 schema 版本相互独立。
+
+**文件打开与追加**。首次写入时按流打开文件：
+
+- 已有文件必须校验权限 `0600`、属主为当前用户，且是普通文件；Linux 上用
+  `O_NOFOLLOW` 拒绝最终一级符号链接。不满足返回永久错误，不 ack。
+- 首次创建文件后 fsync 父目录；文件以 `O_APPEND|O_CREATE` 语义打开，只写句柄
+  可用 `O_WRONLY`；需要检查文件尾时使用 `O_RDWR` 或单独的只读句柄。
+- 每条记录完整写入（含行尾 `
+`）并成功 `fsync` 后，`dlq_records` 才加一，且之后
+  才允许跳过/移除该记录。每条记录一次 fsync，不做组提交。
+- 崩溃半行：首次打开已有文件时检查最后一个字节；文件非空且不以 `
+` 结尾时，
+  下一次真实追加在 JSON 记录前补一个 `
+`，并与该记录在同一次写入中一起 fsync。
+  旧半行保留为坏行，新记录一定从独立行开始；解析时跳过坏行。
+- 运行期检查：Writer 打开文件后记住身份（`dev/ino`）和期望长度；每次追加前
+  `stat` 路径，确认仍是同一文件且长度等于期望值；追加并 fsync 后再次确认同一
+  文件且长度等于期望值。路径消失、inode 改变、长度变化或其他变化都视为 DLQ
+  写入失败：不 ack、不继续发送后续记录、返回永久错误（退出码 1）。
+- 只追加，不自动清理、不自动轮转、不设保留期、不加 CRC、不提供回放工具。多个
+  进程共用同一个 `state_dir` 不受支持；DLQ 也不提供进程锁。`instance_id` 变化会
+  对应新的 `StreamID` 和新的 DLQ 文件。
+- 检查与 ack 之间仍存在外部并发删除/替换/截断的残余竞态；运行中修改 DLQ 文件
+  不属于支持范围，运维应在进程停止后清理。
+
+### 7.4 指标、告警与退出码
+
+- `send_failures`：每次 `Sink.Write` 返回错误都加一，包括初始整批失败、逐条隔离
+  失败、Retryable/Backoff 失败和 Permanent 失败；成功不加。
+- `retry_failures`：每次因 `Retryable` / `Backoff` 进入重试加一，按失败发生次数计，
+  不按记录数计。
+- `dlq_records`：每条记录成功写入 DLQ 并 fsync 后加一，按记录数计，不按批次数计；
+  写失败不加。
+- 心跳与 SIGUSR1 快照都输出上述字段。重试期间不 ack，已读出未确认的 in-flight
+  字节继续计入 `lag_bytes`。
+- 每成功写入一条 DLQ 记录至少输出一条 warning，包含 stream、key、failure 与错误
+  摘要（摘要最多 512 字节），不得包含记录的 `data` / `data_b64` 载荷。`HasIndex`
+  非法的回退也必须 warning；`HasIndex == false` 的合法降级不按非法索引告警。
+  重试不要求每次失败都记录日志，由计数器和心跳体现。
+- 退出码：`0` 正常退出 / SIGTERM 完成有界清理 / context 取消；`1` 不可继续的
+  永久错误（配置、状态、超长行、交接文件丢失、DLQ 写/fsync 失败等）；`2` 保留
+  语义位，当前版本不再产生（sink 的 Retryable/Backoff 进程内重试，不退出）；
+  `3` 启动时源路径不存在。
+- 5 秒退出总预算覆盖停止读取、join 后台 goroutine、等待重试、关闭 sink 与关闭
+  DLQ Writer；超时看门狗独立于业务 goroutine，不等待 Pipeline 状态锁、日志锁或
+  sink 锁。超时路径以非零码退出；正常路径先完成 `Run → join → sink.Close`，
+  再关闭 DLQ Writer。
+
+### 7.5 已知边界
+
+- 重试不设上限：sink 永久不可用时进程保持运行、不 ack；没有主动告警通道。
+- 投递阻塞期间源端不发现轮转、源端 lag 不刷新，窗口可能延长到 sink 恢复为止
+  （见 §5.6）。
+- DLQ 只追加、不清理、不回放；磁盘增长由运维负责，人工回放必须保留原幂等键。
+- 崩溃最后一行可能是半条 JSON；无 CRC，解析时跳过坏行。下次真实追加前补 `
+`
+  只修复行边界，不改变“不自动清理”的语义。
+- 非法索引会降级为逐条发送，性能下降但不丢、不误删；sink 实现必须修复。
+- 运行期外部修改 DLQ 文件只在检查点被发现；检查与 ack 之间仍有并发竞态。
+- 每记录 fsync，不做组提交；批量永久失败的吞吐不在本版优化范围。
+
+## 8. 崩溃恢复分支
 
 下表是恢复与失败分支的**设计契约**；实际能力与限制见 [README](../README.md)
 与 CHANGELOG。**这是实现的核心，也是混沌测试要逐条覆盖的对象。**
@@ -451,8 +667,8 @@ sink.Write(batch) 返回 nil
 | **R5**  | 源变短（`offset > size`） | `epoch++`，从 0 重读                          | 否      |
 | **R6**  | 前缀指纹不匹配              | 判定为文件被改写或 inode 复用；`epoch++`，从 0 重读      | —      |
 | **R7**  | 持久化位置不在记录边界上         | **理论上不应发生（I4）**。若发生：回退到本记录起点重读            | 是（安全）  |
-| **R8**  | sink 不可达             | 进度不动，进程以非零码退出，由 systemd 重启；`lag` 上升            | 是（安全）  |
-| **R9**  | 永久失败（poison）         | 写 DLQ → 跳过并推进水位 → 计数告警                    | —      |
+| **R8**  | sink 暂时不可达（Retryable / Backoff） | 进程内退避重试，不推进水位、不退出；`lag` 中的 in-flight 字节保留；等待可取消 | 是（安全）  |
+| **R9**  | 永久失败（poison）         | 定位记录 → 写 DLQ 并 fsync → 跳过 → 其余记录成功或进 DLQ 后 ack 原批次；DLQ 失败则停止 | 允许 DLQ/sink 重复 |
 | **R10** | 状态版本不匹配              | 迁移；失败则保守回退                                | 是（安全）  |
 | **R11** | 当前文件找不到，交接日志还有 pending | 告警；从最早、可定位的 pending 进入新 epoch；不按当前 path 跳过它 | 是（安全）  |
 | **R12** | pending 找不到 / 交接日志损坏  | `ErrHandoffLost` 失败关闭，不跳过该条目去读更晚文件            | —      |
@@ -464,21 +680,24 @@ sink.Write(batch) 返回 nil
 
 ---
 
-## 8. 并发模型演进
+## 9. 并发模型演进
 
-刻意分期引入并发。**v0 零并发**，因为它已能验证全部核心不变量。
+并发按阶段引入：先保证单流串行模型下的核心不变量，再扩展多流与并行。
 
 | 阶段     | 模型                                           | 验证什么           |
 | ------ | -------------------------------------------- | -------------- |
-| **v0** | 单 goroutine，轮询单文件，阻塞式                        | 状态机、两个水位、崩溃恢复  |
-| **v1** | 每流一个 reader goroutine；sender 串行              | 多流、轮转、inode 复用 |
-| **v2** | sender 按 `stream` 哈希分到 N 个 worker（同流串行、跨流并行） | 吞吐、保序          |
-| **v3** | WAL 写入者独立 goroutine + 组提交                    | 全量             |
+| **当前** | 单 reader goroutine；inotify 唤醒 + 轮询兜底；sender 串行；重试、逐条隔离与 DLQ 在同一 goroutine | 状态机、两个水位、轮转交接、投递失败处理 |
+| **后续：多流** | 每流一个 reader goroutine；sender 串行              | 多流、公平性      |
+| **后续：并行 sender** | sender 按 `stream` 哈希分到 N 个 worker（同流串行、跨流并行） | 吞吐、保序          |
+| **后续：WAL** | WAL 写入者独立 goroutine + 组提交                    | 全量             |
 
 当前实现仍只有一个 reader goroutine；inotify watcher 只是唤醒者，heartbeat
 与 `SIGUSR1` 循环只读 Source 的原子快照，它们在 `Run` / `main` 返回前被 join，
 不会与 `Close` 重叠。watcher 的 `Close` 也会 join 自己的读取 goroutine。
-表中的多流并发模型是设计演进方向，不是当前能力。
+投递重试、逐条隔离和 DLQ 写入都在这个 reader/sender goroutine 上串行发生；
+重试等待不持有 Pipeline 状态锁、日志锁或 sink 锁，外部 `Snapshot`、心跳与
+`SIGUSR1` 可以继续读取计数。DLQ Writer 只由这个 goroutine 调用，并在 `Run`
+返回后、退出预算内关闭。表中的多流并发模型是设计演进方向，不是当前能力。
 
 **保序规则**：同一个 `stream` 上任何时刻**最多一个在途批次**。跨流可并发。
 
@@ -507,3 +726,4 @@ sink.Write(batch) 返回 nil
 | **D11** | agent 不解析业务内容（severity、结构），解析放 sink | 解析规则会变，规则一变就要回放历史；agent 不该被日志格式绑死。唯一例外是多行聚合，它跨多次 read，只能在 agent 做 |
 | **D12** | 超长行报错停止，不静默截断                       | 截断会产出内容错误的记录，且占一个正常的位置键，事后极难发现。符合 D7                              |
 | **D13** | 记录型文档按「只回答一个问题」拆分，引用用锚点不用章节号        | 章节号会随插入错位（本项目发生过 6 处悬空引用）；一个事实只允许有一个权威出处，其他位置只链接                  |
+| **D14** | 投递端失败处理：Retryable/Backoff 在进程内无限重试；Permanent 先写 DLQ 并 fsync 再跳过；DLQ 只追加、不自动清理 | 暂时故障恢复后自动追平，毒记录不再堵死整条流；删除死信需要单独定义数据丢失政策，不能默认自动清理 |

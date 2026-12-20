@@ -8,9 +8,9 @@ import (
 
 // signalLoop 是一个可取消、可 join 的信号处理循环。
 //
-// v0.1.1 的 SIGUSR1 goroutine 只监听 ctx.Done：Pipeline.Run 因业务错误
-// 返回时 ctx 还没有被取消，goroutine 会继续运行，随后 main 关闭 sink/source
-// 时它可能正好在 Snapshot 里访问已经关闭的源。这里显式提供 Stop 并等待
+// 如果 SIGUSR1 goroutine 只监听 ctx.Done，Pipeline.Run 因业务错误返回时
+// ctx 还没有被取消，goroutine 会继续运行；随后 main 关闭 sink/source 时
+// 它可能正好在 Snapshot 里访问已经关闭的源。这里显式提供 Stop 并等待
 // done，保证 main 在释放资源之前所有后台 goroutine 都已退出。
 type signalLoop struct {
 	stop chan struct{}

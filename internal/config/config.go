@@ -2,7 +2,7 @@
 //
 // 选择 JSON 而不是 YAML/TOML（决策 D10）：零第三方依赖意味着
 // 构建不需要网络，对学习和 CI 都更友好。代价是不能写注释。
-// 如果后续确实需要注释，v2 可评估引入 YAML 或 TOML。
+// 如果后续确实需要注释，后续版本可评估引入 YAML 或 TOML。
 package config
 
 import (
@@ -27,7 +27,8 @@ type Config struct {
 	// 它们当成同一条流，去重键会碰撞，导致真实数据被当成重复丢掉。
 	InstanceID string `json:"instance_id"`
 
-	// StateDir 存放 instance_id / state.log。权限应为 0700。
+	// StateDir 存放 state.log、交接日志 handoff/ 与死信队列 dlq/。
+	// 目录权限建议 0700；state_dir 本身不校验权限，dlq/ 会单独校验 0700。
 	StateDir string `json:"state_dir"`
 
 	// MaxLineBytes 是单条记录的上限。logfile 源在窗口翻倍到该上限
@@ -38,8 +39,8 @@ type Config struct {
 	//
 	// 窗口内继续写旧 fd 的数据不会丢；窗口到期后切换并关闭旧 fd，
 	// 之后的写入超出当前版本的保证范围（需要多 fd 常驻才能覆盖）。
-	// 窗口按 poll_interval 向上取整为轮询次数（至少 1 次）。
-	// 0 表示使用默认值，负值非法。
+	// 静默时间按真实经过时间判断；内部仍按 poll_interval 换算轮询计数，
+	// 该计数只保留用于兼容与观测。0 表示使用默认值，负值非法。
 	DrainWindowMS int `json:"drain_window_ms"`
 
 	// Sources 是本机要采集的日志路径。
@@ -57,8 +58,8 @@ type Config struct {
 // 当前版本暂不支持 sources[].tags：该字段已从配置结构中移除，
 // 避免"配置了却被静默忽略"。标签能力等真正进入载荷时再加回。
 type SourceConfig struct {
-	// Path 是日志文件路径。v0 只支持单个具体文件；
-	// v1 起支持 glob（/var/log/app/*.log）。
+	// Path 是日志文件路径。当前只支持单个具体文件；
+	// glob（/var/log/app/*.log）尚未支持。
 	Path string `json:"path"`
 }
 
@@ -76,7 +77,7 @@ type SinkConfig struct {
 
 // Default 返回一份可用的默认配置。
 //
-// 这些数值是需求文档 §6 的"暂定目标"，应以标定探针的实测结果替换。
+// 这些数值是需求文档中的暂定设计参数，应以标定探针的实测结果替换。
 func Default() *Config {
 	return &Config{
 		StateDir:      "./state",

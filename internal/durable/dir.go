@@ -21,8 +21,8 @@ import (
 // 会正常执行。
 //
 // 注意：syscall.EINVAL 不是 os.ErrInvalid（后者是 os 包自己的哨兵错误），
-// errors.Is(syscall.EINVAL, os.ErrInvalid) 为 false。v0.1.1 只写了前者，
-// 所以降级分支实际上永远不生效。
+// errors.Is(syscall.EINVAL, os.ErrInvalid) 为 false；只检查 os.ErrInvalid
+// 会让降级分支永远不生效，因此这里同时检查两者。
 func SyncDir(dir string) error {
 	return syncDir(dir, func(f *os.File) error { return f.Sync() })
 }

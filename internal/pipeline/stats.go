@@ -20,7 +20,11 @@ type Stats struct {
 
 	EpochBumps   uint64
 	SendFailures uint64
-	LastAckAt    time.Time
+	// RetryFailures 按进入重试的失败发生次数计，不按记录数计。
+	RetryFailures uint64
+	// DLQRecords 是成功写入 DLQ 并 fsync 的记录数，按记录数计。
+	DLQRecords uint64
+	LastAckAt  time.Time
 
 	// SourceRotations / SourceGone 是源侧的累计计数。
 	// 没有直接写入 s.stats，而是通过可选接口从源读取：这两个值
@@ -83,6 +87,8 @@ func (p *Pipeline) LogStats(trigger string) {
 		"lag_known", st.LagKnown,
 		"epoch_bumps", st.EpochBumps,
 		"send_failures", st.SendFailures,
+		"retry_failures", st.RetryFailures,
+		"dlq_records", st.DLQRecords,
 		"last_ack_at", lastAck,
 		"source_rotations", st.SourceRotations,
 		"source_gone", st.SourceGone,
@@ -146,6 +152,18 @@ func (p *Pipeline) addEpochBump() {
 func (p *Pipeline) addSendFailure() {
 	p.mu.Lock()
 	p.stats.SendFailures++
+	p.mu.Unlock()
+}
+
+func (p *Pipeline) addRetryFailure() {
+	p.mu.Lock()
+	p.stats.RetryFailures++
+	p.mu.Unlock()
+}
+
+func (p *Pipeline) addDLQRecord() {
+	p.mu.Lock()
+	p.stats.DLQRecords++
 	p.mu.Unlock()
 }
 

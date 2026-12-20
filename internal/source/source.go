@@ -24,8 +24,8 @@ type Cursor string
 var (
 	// ErrSourceGone 表示“启动时源就不存在”。
 	//
-	// v0.1.1 起，运行中路径消失由 logfile 自己保留旧 fd 并等待路径重现，
-	// 不再返回这个错误。上层看到它时按退出码 3 交给 systemd 退避重启。
+	// 运行中路径消失由 logfile 自己保留旧 fd 并等待路径重现，不返回这个
+	// 错误。上层看到它时按退出码 3 交给 systemd 退避重启。
 	ErrSourceGone = errors.New("source: gone")
 
 	// ErrTruncated 表示源变短了（典型的 copytruncate 轮转）。

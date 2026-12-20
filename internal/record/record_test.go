@@ -58,7 +58,7 @@ func TestEnd(t *testing.T) {
 	}
 }
 
-// TestEndUsesWidthForCRLF 锁定 v0.1.1 的字节记账：
+// TestEndUsesWidthForCRLF 锁定字节记账：
 // "a\r\n" 的 Data 长度是 1，但它在源里占 3 字节。
 func TestEndUsesWidthForCRLF(t *testing.T) {
 	r := Record{Offset: 100, Length: 1, Width: 3, Data: []byte("a")}

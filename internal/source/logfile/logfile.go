@@ -1,9 +1,11 @@
 // Package logfile 实现日志文件源。
 //
-// 当前实现是轮询 + 单文件 + 无 inotify，但轮转与并发边界已经补齐：
+// 当前实现是单文件 + inotify 提前唤醒 + 轮询兜底，轮转与并发边界已经补齐：
 //
 //   - 身份判据用 (dev, ino) + 文件前缀指纹；前缀同时记录长度 HeadLen，
 //     这样空文件/短文件启动后重启不会误判；
+//   - 发现新文件先写交接日志并 fsync，再 pin 住 fd；恢复时按身份与
+//     发现顺序找回尚未读完的文件；
 //   - 每次检查只做“一次 open + fstat + 同一 fd 读前缀”，不再把
 //     stat(path) 与 open(path) 拼成两次查询（消除 TOCTOU）；
 //   - rename 换 inode：立即 open 并 pin 住新文件，旧 fd 继续读到
@@ -23,13 +25,13 @@
 // 重启后从半条记录中间开始读，那半条的前半段就永久丢失。
 // 所以超出最后一个换行符的字节不会被消费，下次再从同一位置读。
 //
-// v1 还要补的东西（每一项在 docs/architecture.md §5 都有对应的恢复分支）：
+// 当前仍未覆盖的能力：
 //
-//   - inotify：避免轮询延迟。必须处理 IN_Q_OVERFLOW（事件丢失时全量重扫），
-//     并注意 fs.inotify.max_user_watches 上限。NFS/CIFS 上 inotify 不可用，
-//     需要保留轮询兜底。
 //   - statx 的 btime：与 (dev, ino) + 头部指纹一起判定"这是不是同一个文件"。
 //   - 多行记录：需要跨行的续行规则 + 静默超时，边界不再等于换行符。
+//
+// inotify 在本包中只负责提前唤醒；正确性仍由轮询、身份比较与交接日志承担，
+// 溢出触发全量重扫，初始化或读取失败退回纯轮询。
 package logfile
 
 import (
@@ -75,11 +77,12 @@ type cursorState struct {
 }
 
 const (
-	// defaultDrainPolls 是未配置 drain 窗口时的切换前空轮询次数。
+	// defaultDrainPolls 是未配置 drain 窗口时的默认轮询计数基数。
 	//
-	// 生产默认轮询间隔 200ms，3 次即约 600ms 的静默窗口；main 会按
-	// config.drain_window_ms 覆盖它。测试可以用 WithDrainWindow 指定更短
-	// 的窗口，避免为了等 600ms 而拖慢单测。
+	// 生产默认轮询间隔 200ms，3 次约等于 600ms 的默认静默窗口；main 会按
+	// config.drain_window_ms 覆盖它。实际是否切换到 pinned 文件由
+	// drainWindow（真实经过时间）判断，drainPolls 只保留用于兼容与观测。
+	// 测试可以用 WithDrainWindow 指定更短窗口，避免为了等 600ms 拖慢单测。
 	defaultDrainPolls = 3
 
 	// maxHeadLen 是指纹最多覆盖的字节数。
@@ -136,8 +139,9 @@ func WithStateDir(dir string) Option {
 
 // WithDrainWindow 设置 rename 后旧 fd 的静默窗口。
 //
-// 窗口按轮询次数实现：polls = ceil(window / pollInterval)，至少 1 次。
-// 窗口内继续写旧 fd 的数据不会丢；窗口外的写入超出本版本保证范围。
+// 是否切换按 drainWindow 的真实经过时间判断；同时保留
+// polls = ceil(window / pollInterval)（至少 1 次）的轮询计数用于兼容与
+// 观测。窗口内继续写旧 fd 的数据不会丢；窗口外的写入超出本版本保证范围。
 func WithDrainWindow(window time.Duration) Option {
 	return func(s *Source) {
 		if window <= 0 {
@@ -566,7 +570,7 @@ func (s *Source) readLocked() ([]byte, error) {
 // checkLocked 判断路径处的文件是否还是当前打开的那个。
 //
 // 它只更新状态，不在这里返回 ErrReset：换文件后旧 fd 可能还有写入方
-// 追加的数据，必须先把旧 fd 读到连续 drainPolls 次轮询都没有新字节，
+// 追加的数据，必须先让旧 fd 静默达到 drainWindow（按真实经过时间判断），
 // 才允许上层 Reset 并切到 pinned 文件。
 func (s *Source) checkLocked() error {
 	snap, err := openSnapshot(s.path)

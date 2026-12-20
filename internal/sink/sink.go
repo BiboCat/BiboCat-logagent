@@ -66,7 +66,7 @@ func (i Idempotency) String() string {
 type Failure int
 
 const (
-	// Retryable：暂时性失败（连接重置、5xx、超时）。退避后重试同一批。
+	// Retryable：暂时性失败（连接重置、5xx、超时）。退避后重试当前待发送记录。
 	Retryable Failure = iota
 
 	// Backoff：对端明确要求放慢（429 带 Retry-After）。按 Hint 等待后重试。
@@ -112,14 +112,83 @@ func (e *SinkError) Error() string {
 
 func (e *SinkError) Unwrap() error { return e.Err }
 
-// Classify 把任意错误归类。未包装成 SinkError 的错误一律视为 Retryable——
-// 因为"未知"的最安全解释是"可能只是暂时故障"，而不是"永久失败"。
+// RecordError 是 Sink 的可选错误类型：在整批失败的同时指出一条永久失败的记录。
+//
+// 契约：
+//
+//   - Index 是【本次 Write 收到的切片】内的 0 基位置，不是原始逻辑批次的位置。
+//     移除记录后再次发送时，索引必须按当前传入的切片重新计算。
+//   - Index 只指出那条永久失败记录，【不表示它之前的记录已经成功】。
+//     返回错误时可能已经写入任意一部分记录，调用方必须重发其余 pending。
+//   - HasIndex 显式表示 Index 是否有意义；不能用 Index 的零值表示“没有索引”。
+//     HasIndex == false 是合法的“无可靠索引”降级，调用方应逐条定位。
+//   - HasIndex == true 但索引为负或越界属于 Sink 实现错误；调用方不得据此
+//     删除任何记录，应记 warning 后逐条定位。
+//   - 一次 Write 只通过一个 RecordError 报告一条永久失败；发现多条或无法确定
+//     数量时返回 HasIndex == false 的 Permanent（或等价的 SinkError）。
+//   - 只有 Failure == Permanent 时才使用 Index；Retryable/Backoff 即使带了
+//     索引也忽略索引，重试当前待发送记录，不得写 DLQ。
+//   - 当批次只剩一条记录时，索引缺失或非法不再有“指哪条”的歧义，调用方直接
+//     按这一条的失败分类处理，避免无限降级。
+//
+// RecordError 与 SinkError 嵌套时，只要 errors.As 能找到 RecordError，
+// 就以 RecordError 的 Failure/Hint/HasIndex/Index 为准。
+type RecordError struct {
+	Op       string // 形如 "http post /_bulk"，用于日志
+	Index    int    // 本次 Write 收到切片内的 0 基索引
+	HasIndex bool   // Index 是否有意义
+	Failure  Failure
+	Hint     time.Duration // 仅 Failure==Backoff 时有意义
+	Err      error
+}
+
+func (e *RecordError) Error() string {
+	op := e.Op
+	if op == "" {
+		op = "write"
+	}
+	if e.Err == nil {
+		if e.HasIndex {
+			return fmt.Sprintf("sink: %s: %s: record[%d]", op, e.Failure, e.Index)
+		}
+		return fmt.Sprintf("sink: %s: %s", op, e.Failure)
+	}
+	if e.HasIndex {
+		return fmt.Sprintf("sink: %s: %s: record[%d]: %v", op, e.Failure, e.Index, e.Err)
+	}
+	return fmt.Sprintf("sink: %s: %s: %v", op, e.Failure, e.Err)
+}
+
+func (e *RecordError) Unwrap() error { return e.Err }
+
+func validFailure(f Failure) bool {
+	return f == Retryable || f == Backoff || f == Permanent
+}
+
+// Classify 把任意错误归类。优先级固定为：RecordError → SinkError → 未知。
+//
+//   - errors.As 能找到一个 *RecordError 时，以它的 Failure/Hint 为准，无论它
+//     被 SinkError 包在里面还是包着 SinkError。
+//   - 其次找 *SinkError。
+//   - 未包装或无法识别的错误一律视为 Retryable——"未知"的最安全解释是
+//     "可能只是暂时故障"，而不是"永久失败"。
+//   - 未知的 Failure 枚举值同样按 Retryable 处理，不能送进 DLQ。
 func Classify(err error) (Failure, time.Duration) {
 	if err == nil {
 		return Retryable, 0
 	}
+	var re *RecordError
+	if errors.As(err, &re) {
+		if !validFailure(re.Failure) {
+			return Retryable, 0
+		}
+		return re.Failure, re.Hint
+	}
 	var se *SinkError
 	if errors.As(err, &se) {
+		if !validFailure(se.Failure) {
+			return Retryable, 0
+		}
 		return se.Failure, se.Hint
 	}
 	return Retryable, 0
@@ -132,23 +201,31 @@ type Sink interface {
 
 	// Idempotency 声明去重强度。
 	//
-	// 当前版本：只用于启动日志与文档承诺，核心尚未据此调整
-	// 重试策略（进程内重试/DLQ 要等 v1）。因此把它当“声明”，
-	// 不要当“已经生效的去重保证”。
+	// 当前版本：只用于启动日志与文档承诺，核心的重试与 DLQ 策略不据此
+	// 改变。因此把它当“声明”，不要当“已经生效的去重保证”。
 	Idempotency() Idempotency
 
 	// Write 交付一批记录。
 	//
-	// 契约（三条，每条都是踩过坑的）：
+	// 契约（每条都是踩过坑的）：
 	//
-	//  1. 返回 nil 表示【这批已经持久化】。只有 nil 才能让确认水位前进（I1）。
+	//  1. 返回 nil 表示【整个传入批次已经持久化】。只有全部记录都有归宿
+	//     （本批成功，或永久失败记录已写入 DLQ）才能让确认水位前进（I1）。
 	//
-	//  2. 批次是原子单位：要么全部成功，要么整体返回错误由核心整批重试。
-	//     不支持"部分成功"——那会让确认水位无法单调推进，并且需要记录
-	//     "第 3/7/9 条没成功"这种状态，会毁掉恢复逻辑的简洁性。
-	//     （除非 sink 原生支持逐条 ack。）
+	//  2. 返回错误时，这批可能已经写入任意一部分记录。调用方不能假设索引之前
+	//     的前缀已经成功，必须重发 pending 中所有未确认记录；允许因此产生
+	//     重复，sink 按 record.Key.ID() 去重。不能因部分成功提前确认。
 	//
-	//  3. 实现必须幂等或能容忍重试：核心可能因为崩溃恢复而重发已成功的批次。
+	//  3. 批次仍是成功单位，但为了定位永久失败，调用方可以对同一个逻辑批次
+	//     多次调用 Write，也可能改为逐条发送。实现必须接受长度为 1 的批次，
+	//     并允许同一个逻辑批次被调用多次。
+	//
+	//  4. 一次 Write 最多通过一个 RecordError 报告一条永久失败。只有确认本次
+	//     只有一条时才能带索引；多条或数量不确定时返回 HasIndex == false 的
+	//     Permanent 错误，由调用方逐条定位。索引只指出永久失败记录，不代表
+	//     它之前的记录已经成功。
+	//
+	//  5. 实现必须幂等或能容忍重试：核心可能因为崩溃恢复而重发已成功的批次。
 	//
 	// ctx 被取消时实现应尽快返回；但如果请求已经发出去了，
 	// 宁可返回可重试错误，也不要假装成功——假装成功会导致真的丢数据。

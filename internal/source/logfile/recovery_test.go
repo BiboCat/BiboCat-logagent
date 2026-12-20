@@ -419,14 +419,14 @@ func TestUpgradeFromV013CursorWithoutJournal(t *testing.T) {
 	if err := s1.Resume(""); err != nil {
 		t.Fatalf("Resume: %v", err)
 	}
-	// 只读第一行，模拟 v0.1.3 的 state.log 里只有这个 cursor。
+	// 只读第一行，模拟旧版 state.log（只有这个 cursor，没有交接日志）。
 	data, c1, err := s1.Next(context.Background())
 	if err != nil || string(data) != "a1\n" {
 		t.Fatalf("read A: data=%q err=%v", data, err)
 	}
 	_ = s1.Close()
 
-	// v0.1.3 没有交接日志：删掉它，启动不能被“日志损坏/缺失”阻塞。
+	// 旧版没有交接日志：删掉它，启动不能被“日志损坏/缺失”阻塞。
 	if err := os.RemoveAll(filepath.Join(stateDir, "handoff")); err != nil {
 		t.Fatalf("remove handoff: %v", err)
 	}
@@ -437,7 +437,7 @@ func TestUpgradeFromV013CursorWithoutJournal(t *testing.T) {
 	}
 	defer s2.Close()
 	if err := s2.Resume(c1); err != nil {
-		t.Fatalf("Resume v0.1.3 cursor without journal: %v", err)
+		t.Fatalf("Resume legacy cursor without journal: %v", err)
 	}
 	data, _, err = s2.Next(context.Background())
 	if err != nil || string(data) != "b1\n" {

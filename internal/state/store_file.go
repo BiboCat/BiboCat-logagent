@@ -144,8 +144,8 @@ func decodeLine(line []byte) (Position, bool) {
 		return Position{}, false
 	}
 	if w.V != version.SchemaVersion {
-		// 版本不匹配属于 R10 分支。v0 直接判为不可信，
-		// 让调用方按 I6 回退；v1 起在这里插入迁移。
+		// 版本不匹配属于 R10 分支：当前直接判为不可信，让调用方按 I6
+		// 回退；将来新增 SchemaVersion 时在这里提供迁移路径。
 		return Position{}, false
 	}
 	want, err := w.computeCRC()
