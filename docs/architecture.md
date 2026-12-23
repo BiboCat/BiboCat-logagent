@@ -2,7 +2,7 @@
 
 | 项    | 值                      |
 | ---- | ---------------------- |
-| 文档版本 | v0.2.1                 |
+| 文档版本 | v0.2.2                 |
 | 职责   | **只回答：怎么做到的，以及为什么这么选** |
 | 读者   | 实现者、贡献者                |
 
@@ -22,7 +22,7 @@
          cmd/logagent          （main：读配置、装配、信号、注入 DLQ Writer）
                 │
                 ▼
-         internal/pipeline     （唯一的编排者：串起 源→切分→投递/重试/DLQ→确认）
+         internal/pipeline     （唯一的编排者：串起 记录批次→投递/重试/DLQ→确认）
         ╱        │        ╲
        ▼         ▼         ▼
   internal/   internal/  internal/
@@ -50,9 +50,10 @@
 | `internal/dlq` 只依赖 `record` / `sink` / `durable`，不依赖 `pipeline`；`pipeline` 只通过自己定义的 `DLQWriter` 接口调用，具体 Writer 由 `cmd/logagent` 注入 | DLQ 可独立测试，投递失败处理不绑定具体落盘实现 |
 | `record` 绝不知道 inode、路径、文件格式                | 它是纯数据单元             |
 
-**关键约束：内核只认识「不透明游标 + 字节流」**，不认识 inode / offset / 路径。
-这是 D3 的落地方式：当前版本只有 file 一个源，但接口按 journald（cursor）、容器 CRI、
-push→WAL 三种未来形态设计过，三者都能装进来。
+**关键约束：Pipeline 内核只认识「不透明游标 + 完整记录批次」**，不认识 inode / offset /
+路径，也不按换行拆源数据。行级细节留在 `source/logfile`，多行切分留在
+`source/multiline`；二者都面对 `source` 包的窄接口。这是 D3 的落地方式，接口按
+journald（cursor）、容器 CRI、push→WAL 三种未来形态保留。
 
 ---
 
@@ -65,7 +66,7 @@ push→WAL 三种未来形态设计过，三者都能装进来。
 | **I1** | 持久化进度**只能**在记录已有归宿之后推进：整批 sink 成功，或永久失败记录已 fsync 进 DLQ 且批次内其余记录都已成功；DLQ 写成功本身不等于水位立即前进 | 丢数据         | `state_test.go`（`ErrGap` 拒绝推进）、`pipeline/delivery_test.go`  |
 | **I2** | WAL 回收**只能**跟随确认水位，绝不能跟随读取水位                 | 丢数据         | —                                                                       |
 | **I3** | 每个流的持久化进度必须**单调递增且连续**；跳过一批即视为丢数据，必须报错而非静默接受 | 静默丢数据       | `state_test.go`（`TestAcknowledgeRejectsGap`）                            |
-| **I4** | 持久化进度必须**落在记录边界上**                           | 恢复时产出被截断的记录 | `logfile_test.go`（`TestNextOnlyReturnsCompleteRecords`）、`frame_test.go` |
+| **I4** | 持久化进度必须**落在记录边界上**                           | 恢复时产出被截断的记录 | `logfile_test.go`（`TestNextOnlyReturnsCompleteRecords`、`TestNextLinesReturnsCompletePhysicalLines`）、`frame_test.go` |
 | **I5** | 幂等键必须**稳定**：同一记录任何时候重算结果相同                   | 去重失效 → 永久重复 | `record_test.go`                                                        |
 | **I6** | 状态损坏时**回退（产生重复）而不是前进（产生丢失）**                 | 丢数据         | `store_file_test.go`（撕裂尾部被丢弃）                                           |
 
@@ -101,11 +102,56 @@ type EpochStarter interface {
 `EpochStarter` 不扩大 `Source` 主体。文件源实现它，使 `state.log` 在新 epoch
 保存确定的起始 cursor，而不是空串；还没有“起点是什么”的源继续走旧路径。
 
+v0.2.2 另有两层内部契约（`internal/source`）：
+
+```go
+type PositionKey string // 稳定的行/记录结束边界键，不用于 Resume
+
+type Line struct {
+    Data   []byte        // 含行尾的原始字节
+    Width  int
+    Offset uint64        // 行起始数值 offset
+    End    Cursor        // 行结束后的位置
+    EndKey PositionKey
+}
+type LineSource interface {
+    ID() record.StreamID
+    Resume(Cursor) error
+    NextLines(ctx context.Context) ([]Line, error)
+    Close() error
+}
+
+type RecordEntry struct {
+    Data   []byte
+    Width  int
+    End    Cursor
+    EndKey PositionKey
+}
+type RecordSource interface {
+    ID() record.StreamID
+    Resume(Cursor) error
+    NextRecords(ctx context.Context) ([]RecordEntry, error)
+    Close() error
+}
+```
+
+- `line→record` 的边界由 `internal/source/multiline` 包装器决定；Pipeline 只消费
+  `RecordSource` 的非空记录批次，`Stream/Epoch/Offset/Length/ReadAt` 仍由 Pipeline
+  按当前持久 offset 与每条 `Width` 填充。
+- `NextLines` 一次返回一批完整物理行（含原始行尾），不返回半行、不返回空成功批次；
+  在成功返回前检查 context，未成功时不得消费行或推进位置；不得在一次返回里同时给出
+  旧行和 `ErrReset`/`ErrTruncated`。
+- 行源 `logfile.Source` 同时保留旧的 `Source.Next` 作为 `NextLines` 的兼容适配；
+  生产 Pipeline 不再调用 `Next`。`multiline.Wrapper` 实现 `RecordSource` 并转发
+  `ID/Resume/Close/StartEpoch`、lag/counter 与源统计能力。
+- 记录内容内部的换行不代表记录边界；`RecordEntry.End` 指向整条记录之后，`EndKey`
+  只用于超时边界重放比较。
+
 **契约要点**：
 
 1. **可重放性**：同一个 `Cursor` 重放必须得到同样的字节序列。不满足它的东西（网络 push socket）不能直接实现本接口——必须先落成本地 WAL，再把 WAL 当作 Source。
 2. **`ID()` 跨重启稳定**，且包含 `instance_id`。
-3. **返回的字节必须落在记录边界上**（本项目最容易被误实现的一条）。若 Source 只顾"读了多少就推进多少"，持久化位置就会落在记录中间，重启后从半条记录中间开始读，**那半条的前半段永久丢失**。详见 §5.1。
+3. **返回的数据/记录必须落在记录边界上**（本项目最容易被误实现的一条）。若源只顾"读了多少就推进多少"，持久化位置就会落在记录中间，重启后从半条记录中间开始读，**那半条的前半段永久丢失**。详见 §5.1 与 §5.7。
 4. `Next` 返回的 `next` 只是**候选位置**，尚未成为事实。只有经过 `state.Acknowledge` 才写入磁盘。
 5. `Next` 返回的 `data` 归调用方所有：Source 保证返回后不再改写该切片（否则跨 goroutine 传递会读到被覆盖的内存——经典的 slice 别名 bug）。
 
@@ -116,7 +162,7 @@ type EpochStarter interface {
 | `ErrSourceGone`  | 启动时源不存在               | 退出码 3；运行中路径消失由 Source 保留旧 fd 等待 |
 | `ErrTruncated`   | 文件变短（copytruncate）      | `epoch++`，从 0 重读     |
 | `ErrReset`       | 位置语义失效（inode 复用、前缀指纹不匹配、同 inode 就地改写） | `epoch++`，从 0 重读     |
-| `ErrLineTooLong` | 单条记录超过 `max_line_bytes` | **停下来报错**，不静默截断（D12） |
+| `ErrLineTooLong` | 单条物理行或整条多行记录超过 `max_line_bytes` | **停下来报错**，不静默截断（D12）；错误带 stream、记录起始 offset、limit |
 | `ErrHandoffLost` | 交接日志损坏，或 cursor / 交接日志要求的文件无法定位/校验 | 永久错误，失败关闭，不跳过该条目去读更晚的文件 |
 
 ### 3.2 Sink
@@ -255,9 +301,9 @@ Go 没有 typestate，编译器帮不上忙，所以只能用「让错误写法�
 
 ### 5.1 记录边界：为什么必须在这里推进
 
-一条硬约束：**Source 只在记录边界上推进游标**。
+一条硬约束：**源只在完整行/记录边界上推进游标**。
 
-按行切分的源，读到 64 KiB 时最后一个字节很可能不是换行符。如果这时整个推进游标，
+行源读到 64 KiB 时最后一个字节很可能不是换行符。如果这时整个推进游标，
 持久化的位置就落在记录中间（破坏 I4）。重启后从那里 `seek`，那半条记录的前半段
 就再也读不到了——**永久丢失**。
 
@@ -265,9 +311,14 @@ Go 没有 typestate，编译器帮不上忙，所以只能用「让错误写法�
 
 1. 用 `ReadAt` 从当前 offset 读一个窗口，不共享文件偏移
 2. 用 `LastIndexByte` 找窗口内最后一个 `\n`
-3. 只消费到该位置（`consumed = idx + 1`），推进 offset 并返回这段完整记录
+3. 先检查 context、读后身份和 head 校验；确认可交付后才一次性提交 offset，
+   返回窗口内所有完整物理行及各自结束位置
 4. 窗口内没有换行符 → 不推进 offset，下次从同一位置重读（写入方还没写完是正常状态）；
    窗口读满仍无换行则扩大窗口，直到 `max_line_bytes`
+5. 计时器取消等待时，context 检查失败，行源不返回行、不推进位置，之后可从原位置重试
+
+**读后身份失效**必须区分两类：rename 轮转且旧 fd 未排空时，已读出的旧行可交付；同
+inode 被截断/就地改写或读后前缀校验失败时，当前批次作废，不按旧 epoch 交付。
 
 这个 bug 真实发生过：端到端测试里 `state.log` 出现 `cursor.off=65536` 而
 `offset=65502`，差值正好是那条未闭合记录的字节数。回归测试：
@@ -275,19 +326,21 @@ Go 没有 typestate，编译器帮不上忙，所以只能用「让错误写法�
 
 ### 5.2 字节记账
 
-`frame.Frame` 同时带 `Data` 和 `Width`（含分隔符的原始字节数）。
-偏移记账必须用 `Width` 而不是 `len(Data)+1`——后者遇到 CRLF 会产生 1 字节漂移，
-同样破坏 I4。落到 sink 的 `WireRecord` 也带 `width`，消费方按
-`width-length` 判断分隔符：1 字节是 LF，2 字节是 CRLF，从而逐字节还原源文件。
+行和记录都同时带 `Data` 和 `Width`（原始字节数，含行尾/内部行尾）。
+偏移记账必须用 `Width` 而不是 `len(Data)+1`：单行 CRLF 会产生 1 字节漂移，
+多行记录的 `Data` 还去掉了整条记录最后一行的行尾，用 `len(Data)+1` 会破坏 I4。
+落到 sink 的 `WireRecord` 也带 `width`。
 
-`frame.Line` 的 `Pending()` 对 logfile 源恒为 0（因为 Source 已保证边界）。
-它在这里是一层防御性检查，真正会发挥作用的场合是：换成天然按条目分条的源
-（journald、WAL），边界不再等于换行符。
+单行模式：每行一条记录，`Data` 去掉该行行尾。多行模式：`Data` 去掉整条记录最后
+一行的行尾（CRLF 去掉 `\r\n`），保留内部换行和内部 CRLF；`Width` 覆盖所有行尾。
+`frame` 的行切分工具和既有行为测试保留，Pipeline 不再使用 `frame.Line`。
 
 ### 5.3 超长行
 
 单条记录超过 `max_line_bytes` 时，**扩大读取窗口**重试（几何增长，上限即
 `max_line_bytes`），而不是无限吃内存。到上限仍无分隔符 → 返回 `ErrLineTooLong`。
+v0.2.2 中该上限同时约束整条多行记录（所有行原始宽度之和）和单条物理行；多行包装器
+在追加续行前检查，超限错误带 stream、记录起始 offset 和 limit。
 
 选择报错而不是静默截断（D12）：截断会产出内容错误的记录，而且它占一个**正常的位置键**，
 事后极难发现。让 agent 停下来并报清楚原因，符合「宁可停住，不可丢」。
@@ -359,6 +412,12 @@ epoch。崩溃在 `StartEpoch` 与 `ResetTo` 之间时，旧 cursor 与交接日
 fd。身份检查是“一次 open + fstat + 同一 fd 读前缀”，读后还会再确认 size 与
 前缀；就地改写导致的坏批次在 ack 前丢弃。
 
+**多行未闭合记录与新 epoch**：包装器只能有一条未闭合记录。收到 `ErrReset` /
+`ErrTruncated` 时，先把旧 epoch 已形成的完整记录（包括由轮转收尾的未闭合记录）
+返回给 Pipeline，确认后才在下一次调用返回错误；`StartEpoch` 在旧记录确认后清理
+旧 epoch 的边界文件，再把源的起点落盘。轮转/截断收尾不写超时边界，也不能把新文件
+内容拼到旧记录后面。
+
 **drain 窗口**：窗口由 `drain_window_ms`（默认 600ms）配置。窗口内写入旧 fd
 的数据会继续被读取；窗口到期后切换并关闭旧 fd，切换时记录 warning。**窗口外**
 对旧 fd 的写入不在保证范围内；要做到任意时长不丢，需要在源端常驻多个 fd /
@@ -377,21 +436,25 @@ fd。身份检查是“一次 open + fstat + 同一 fd 读前缀”，读后还�
 ### 5.5 lag 的统计口径
 
 `lag_bytes` 是**源端已生成、但尚未被 sink 确认**的字节数，不是“当前文件
-还没读的字节数”。它由两部分相加：
+还没读的字节数”。v0.2.2 由三部分相加：
 
-- Source 侧：当前 fd 的剩余字节（`size - off`）+ 所有 pending（已 pin 的 fd，
+- 源侧：当前 fd 的剩余字节（`size - off`）+ 所有 pending（已 pin 的 fd，
   或交接日志里尚未打开、按路径提示 stat 的文件）；
-- Pipeline 侧：已经通过 `Next` 读出、但还没成功 `Acknowledge` 的在途批次。
+- 包装器侧：已从行源读入但尚未交给 Pipeline 的字节（包括未闭合记录和正在写
+  超时边界的完整记录）；
+- Pipeline 侧：已经通过 `NextRecords` 读出、但还没成功 `Acknowledge` 的在途批次。
 
-Source 不知道 ack 是否发生，Pipeline 也不解析文件；把 lag 拆成这两部分，
-才能让 sink 阻塞时在途批次仍计入 lag，同时不把 `Cursor` 语义泄漏进内核。
-Retryable / Backoff 重试、逐条隔离和 DLQ 写入期间都不 ack，已读出未确认的
-in-flight 字节继续计入 lag，不能归零。任一部分无法取得可信值（路径消失、
-fd 不可 stat 等）时，心跳输出 `lag_known=false`、`lag_bytes=-1`，不使用 0 冒充未知。
+包装器把批次交给 Pipeline 前扣除自己侧并清空 pending，Pipeline 接手后加入在途；
+交接瞬间快照允许短暂少算，但稳定态不重复计数。Source/包装器不知道 ack 是否发生，
+Pipeline 也不解析文件；把 lag 拆成这些部分，才能让 sink 阻塞时在途批次仍计入 lag。
+Retryable / Backoff 重试、逐条隔离和 DLQ 写入期间都不 ack，已读出未确认的 in-flight
+字节继续计入。任一部分无法取得可信值（路径消失、fd 不可 stat 等）时，心跳输出
+`lag_known=false`、`lag_bytes=-1`，不使用 0 冒充未知；源侧未知时不能拿 pending
+字节把它变成已知。
 
-源端侧的 lag 只在 `Next` / 路径检查时刷新；投递重试期间不调用 `Next`，所以
-源端 lag 可能停在旧值。运维通过 `send_failures`、`retry_failures`、心跳和日志
-观察投递阻塞。
+源端侧 lag 只在 `NextLines` / 路径检查时刷新；投递重试期间不调用包装器，所以源端
+lag、超时和轮转发现可能停在旧值，恢复后补做。运维通过 `send_failures`、
+`retry_failures`、`pending_records` / `pending_bytes`、心跳和日志观察投递阻塞。
 
 ### 5.6 发现延迟与模型边界
 
@@ -407,14 +470,105 @@ fd 不可 stat 等）时，心跳输出 `lag_known=false`、`lag_bytes=-1`，不
   的保证范围；文件被移出源路径所在目录树、就地截断/改写导致身份不匹配，也
   不在完整恢复保证内。
 - 交接日志损坏或 required pending 无法定位时失败关闭，不静默重建。
-- **投递阻塞期间源端不发现轮转**：轮转发现与交接登记只在 `Next` 调用时发生；
-  sink 重试（以及任何投递阻塞）期间不调用 `Next`，期间发生的多轮轮转可能跳过
-  未登记的中间文件，源端 lag 也不会刷新。该窗口在 v0.2.0 的源端实现中已经存在，
+- **投递阻塞期间源端不发现轮转**：轮转发现与交接登记只在 `NextLines` /
+  `NextRecords` 调用时发生（包装器不在调用之外后台运行）；sink 重试（以及任何
+  投递阻塞）期间不调用包装器，期间发生的多轮轮转可能跳过未登记的中间文件，
+  超时、轮转发现和源端 lag 也不会刷新。该窗口在 v0.2.0 的源端实现中已经存在，
   v0.2.1 的无限重试会把窗口延长到 sink 恢复为止；本版不修复该窗口，也不承诺
   这段期间的多轮轮转不丢，当前批次和已读出的 in-flight 字节仍按本版规则保证不丢。
 - `.gz` 归档文件不读取；只跟随路径处能被身份校验定位的文件。
-- 多行日志按行切分。
+- 多行记录的能力边界见 §5.7；本版不支持多源/glob、CRI、journald、网络 push。
 - inode 复用防御依赖 `(dev, ino)` 与前缀指纹，不使用 `btime`。
+
+### 5.7 多行记录与静默超时
+
+数据流固定为：
+
+```text
+文件
+  → 原始行源（logfile：物理行 + 位置）
+  → 多行包装器（起始行规则、静默超时、超时边界）
+  → Pipeline（记录批次：攒批、投递、重试、DLQ、ack）
+  → sink
+```
+
+`logfile` 不认识多行规则或静默超时；`multiline.Wrapper` 不认识 sink、重试和 DLQ；
+Pipeline 不认识行、正则和 epoch 细节。单行模式也经过同一个包装器，每行就是一条记录。
+
+**起始规则**（`sources[].multiline.start_pattern`，RE2，必填）：
+
+| 当前状态 | 新行 | 动作 |
+| --- | --- | --- |
+| 无未闭合记录 | 匹配起始模式 | 开始一条新记录 |
+| 无未闭合记录 | 不匹配 | 该行作为单行记录立即产出 |
+| 有未闭合记录 | 匹配起始模式 | 立即结束当前记录，并开始新记录 |
+| 有未闭合记录 | 不匹配 | 追加为续行 |
+
+空行按普通行处理。匹配目标是去掉行尾（含 CRLF 的 `\r`）的行内容。包装器最多持有
+一条未闭合记录，且不能把其后的行越过该记录提前返回。`Data` 去掉整条记录最后一行的
+行尾、保留内部换行；`Width` 是全部原始字节跨度；`Offset` 是第一条行起始偏移；
+`Length = len(Data)`；`ReadAt` 是记录形成并交给 Pipeline 的时刻。`max_line_bytes`
+约束整条记录的原始字节与单条物理行，超限返回永久错误，不截断、不拆条。
+
+**超时状态机**（`timeout_ms` 默认 2000，显式值必须大于 0）：
+
+- 计时从最后一条完整物理行被读入开始，每读入一条新行重置；没有换行符的半行不参与
+  计时，也不产出。
+- 优先级：父 context 取消最高；进入等待前发现当前未闭合记录已超时，则立即收尾、
+  写边界并返回，本次不读取新行；否则等待 `NextLines`。
+- 等待可以用派生子 context 被计时器取消。等待返回行则以实际返回为准（行成功返回后
+  发生的超时按“行已返回”处理）；计时器到点且没有新行则超时收尾；`ErrReset` /
+  `ErrTruncated` 时先收尾旧 epoch 未闭合记录（不写超时边界），下一次调用再返回错误；
+  其他错误按既有语义退出。
+- 超时收尾后本次调用立即返回，不继续等待下一次超时；一次返回至多有一条记录由静默
+  超时结束。普通 EOF 不是收尾信号，最后一条未闭合记录要等超时、下一条起始行或
+  epoch 切换。
+- 投递阻塞（sink 重试/逐条隔离）期间不调用包装器；恢复调用时若已经超过超时，先
+  收尾旧记录并返回，不先读新行。这是进程内观察时间，不是停机时间。
+- 取消（SIGTERM / context）：不产生新批次、不写完新边界、不把未闭合缓冲刷成记录；
+  已经在途且整批都有归宿的批次按 v0.2.1 规则完成 ack；包装器缓冲丢弃，重启从最后
+  确认位置重读。取消发生在边界已经 fsync 之后时，边界保留但不 ack。
+
+**超时边界持久化**：
+
+- 路径 `<state_dir>/multiline/<sha256(StreamID)>.json`；目录 `0700`、文件 `0600`，
+  目录在启用 `multiline` 的正式启动中准备/校验（与 DLQ 同等），文件首次出现超时
+  批次时才创建。单行模式不创建、不校验、不读取、不匹配边界文件；`--check` 始终无
+  副作用。
+- 文件包含格式版本、stream、CRC32C 和稳定边界键列表（当前至多一个条目）。只在要
+  返回的批次包含“由静默超时结束”的记录时写入，写入顺序为同目录临时文件 → 完整写入
+  → fsync → rename → 目录 fsync；写入失败不返回该批、不 ack、退出码 1。文件损坏、
+  版本/stream/CRC 不匹配、权限/属主/符号链接不符合要求或读取失败都是永久错误。
+- 启动/恢复时先加载并校验边界再转发源 `Resume`。重放时行结束稳定键与保存键精确匹配，
+  就在该行后收尾当前记录，即使下一行看起来是续行也不合并。命中的是旧边界时不重写；
+  只有新产生的超时批次写边界。边界文件按批覆盖，不追加增长。
+- 稳定键对日志文件使用 `(dev, ino) + 行结束 offset`，不使用随文件增长变化的 `head`/
+  `headLen`。`Cursor` 继续用于 `Resume` 和 `state.log`；边界比较不使用完整 cursor
+  字符串。没有稳定身份（非 Linux / `id_ok=false`）时行源返回空键，多行模式遇到空键
+  失败关闭；单行模式不受影响。
+- 边界文件不是 ack：不推动 `state.log`。`StartEpoch` 只在旧 epoch 记录确认后清理
+  旧边界，清理/fsync 失败为永久错误；清理成功但转发源 `StartEpoch` 失败时旧边界已
+  无用。外部删除边界文件与“尚未保存边界”不可区分，按无边界处理，不在崩溃恢复保证
+  范围内。
+- 恢复保证范围：正常崩溃，以及 `state.log` 末尾撕裂/最多回到最后一条 ack。若
+  `state.log` 损坏回退跨过已被覆盖的旧边界，重放切法和幂等键可能变化；这是已知边界。
+- 停机/崩溃时间不计入超时：重启后没有已保存边界时，从确认位置重放并重新计时，停机
+  期间写入的续行可能并入重新形成的记录；已经落盘的超时边界仍用于恢复已经切出的记录。
+
+**错误、轮转与取消顺序**：轮转/截断时旧 epoch 已形成的完整记录先交付并确认，再传播
+`ErrReset` / `ErrTruncated`；读后身份确认发现同 inode 被改写/截断时，本次刚读的
+批次作废、不交付；读后确认发现 rename 轮转且旧 fd 未排空时，旧行仍可交付。`StartEpoch`
+由包装器转发给原始行源，并先在旧记录确认后清理旧边界。
+
+**指标**：`pending_records` 是未闭合记录数（0/1），`pending_bytes` 是该记录已缓冲的
+原始字节；`lag_bytes` 包含源未读、包装器已读入未交付、Pipeline 在途三部分（§5.5）。
+`records_read` / `bytes_read` 按交给 Pipeline 的记录数与 `Width` 之和计。
+
+**已知边界**：超时由 agent 观察决定，不是写入方时间戳；sink 投递阻塞期间包装器不被
+调用，超时、轮转发现和源端 lag 刷新延迟到恢复后补做；由下一条起始行、轮转、epoch
+切换决定的边界不持久化；边界文件只保留最新一条，状态回退跨过旧边界时切法可能变化；
+半行永不产出；`max_line_bytes` 对整条记录有效；多行边界不跨 epoch；外部删除边界文件
+不在恢复保证内。
 
 ---
 
@@ -438,12 +592,19 @@ fd 不可 stat 等）时，心跳输出 `lag_known=false`、`lag_bytes=-1`，不
 | `<state_dir>/state.log` | 进度记录，append-only，权限 `0600` |
 | `<state_dir>/handoff/<sha256(StreamID)>.json` | 轮转交接日志：已发现但未证明被 cursor 越过的文件身份，快照替换，权限 `0600` |
 | `<state_dir>/dlq/<sha256(StreamID)>.jsonl` | 死信队列：永久失败记录，append-only，权限 `0600`；目录 `0700`，由启动准备校验 |
+| `<state_dir>/multiline/<sha256(StreamID)>.json` | 超时边界（启用多行时）：稳定结束键、版本/stream/CRC32C；快照覆盖，权限 `0600`；目录 `0700`，只由多行模式准备/校验 |
 
 交接日志是一个完整 JSON 快照（不是 append-only）：`v`、`stream`、`crc`、
 `entries`。`entries` 按发现顺序排列，每条只含 `dev`、`ino`、`id_ok`、`path`、
 `head`、`head_len`；不写 offset，不写 ack。写入顺序为同目录临时文件 → 写完整 →
 `fsync` → `rename` 覆盖 → `durable.SyncDir`；读取时 CRC 或版本不匹配就失败关闭。
 条目上限 4096，超过上限返回 `ErrHandoffLost`。
+
+多行超时边界文件也是完整 JSON 快照（`v`、`stream`、`crc`、`keys`），由
+`internal/source/multiline` 写入；`keys` 当前至多一个稳定位置键。每次超时批次按
+“临时文件 → 完整写入 → fsync → rename → 目录 fsync”覆盖整个文件，只保留最新一条，
+不累积历史。读取时校验文件类型/权限/属主/符号链接、版本/stream/CRC 与条目数量，
+任一不符失败关闭。它不是 `state.log`，不参与 ack。
 
 `state.log` 每行：
 
@@ -516,8 +677,8 @@ sink 失败只分三类：
 - 等待期间不持有 Pipeline 状态锁、日志锁或 sink 锁；心跳、`Snapshot` 和 SIGTERM
   看门狗仍能工作。
 - `context.Canceled`、SIGTERM 属于生命周期，不是 sink 失败分类，按正常退出处理。
-- 投递调用和重试等待期间不调用 `Source.Next`；源端轮转发现与 lag 刷新只在
-  `Next` / 路径检查时发生，窗口边界见 §5.6。
+- 投递调用和重试等待期间不调用 `RecordSource.NextRecords`；源端轮转发现与
+  lag 刷新只在 `NextLines` / `NextRecords` / 路径检查时发生，窗口边界见 §5.6。
 
 ### 7.2 永久失败、索引与逐条隔离
 
@@ -625,6 +786,10 @@ group/other 可写为前提，属于部署边界。
   不按记录数计。
 - `dlq_records`：每条记录成功写入 DLQ 并 fsync 后加一，按记录数计，不按批次数计；
   写失败不加。
+- `records_read` 按交给 Pipeline 的记录数计；`bytes_read` 按这些记录的 `Width`
+  之和计（含内部与末尾行尾）。
+- `pending_records` 是包装器当前未闭合记录数（0/1）；`pending_bytes` 是该记录已缓冲
+  原始字节数。心跳与 SIGUSR1 同时输出两者，和 `lag_bytes` 分开。
 - 心跳与 SIGUSR1 快照都输出上述字段。重试期间不 ack，已读出未确认的 in-flight
   字节继续计入 `lag_bytes`。
 - 每成功写入一条 DLQ 记录至少输出一条 warning，包含 stream、key、failure 与错误
@@ -672,6 +837,8 @@ group/other 可写为前提，属于部署边界。
 | **R10** | 状态版本不匹配              | 迁移；失败则保守回退                                | 是（安全）  |
 | **R11** | 当前文件找不到，交接日志还有 pending | 告警；从最早、可定位的 pending 进入新 epoch；不按当前 path 跳过它 | 是（安全）  |
 | **R12** | pending 找不到 / 交接日志损坏  | `ErrHandoffLost` 失败关闭，不跳过该条目去读更晚文件            | —      |
+| **R13** | 有已保存的超时边界，state 尚未越过该切点 | 重放时按稳定位置键在该行后收尾，重新形成同一条超时记录；写完本批再确认 | 是（安全） |
+| **R14** | 无已保存边界（首次运行、正常超时前崩溃或外部删除） | 从 state cursor 重放并重新计时；停机期间续行可能并入重开记录；不从时间上猜测超时 | 是（安全） |
 
 **注意 R3 的隐藏损失**：agent 停机期间如果 logrotate 把文件转走并压缩 / 删除，
 那段数据永久丢失。唯一的缓解手段是让**源端保留期 > 最长计划停机时间**（见 NFR 3.5）。

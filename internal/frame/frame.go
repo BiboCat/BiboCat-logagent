@@ -1,12 +1,8 @@
 // Package frame 负责把字节流切成"记录"。
 //
-// 注意职责划分：Source 已经保证它返回的字节落在记录边界上
-// （对按行切分的源来说，最后一个字节是分隔符；不完整的尾部由 Source
-// 退回或缓冲）。所以对 logfile 源来说 Pending 恒为 0，
-// Framer 在这里是一层防御性检查，不是主力。
-//
-// 它真正会发挥作用的场合是：换成天然按条目分条的源（journald、WAL），
-// 或者多行记录支持后边界不再等于换行符。
+// v0.2.2 起 Pipeline 不再使用本包：原始行源只返回完整物理行，
+// 多行记录边界由 internal/source/multiline 包装器决定，Pipeline 直接消费
+// 记录批次。本包保留行切分工具和既有行为测试，供兼容与复查使用。
 //
 // 为什么半条记录绝不能产出：它会被打上一个位置键送进 sink；
 // 下一次补齐后整条记录又会被送一次，但它占了两个不同的键（Length 不同），
@@ -29,21 +25,19 @@ type Frame struct {
 	Width int
 }
 
-// Line 按换行符切分字节流，是当前日志文件源使用的切分器。
+// Line 按换行符切分字节流。
 //
-// 当前未支持的形态（见 docs/requirements.md FR-4）：
+// 本包已不在生产读取路径上：logfile 现在直接返回完整物理行（NextLines），
+// 多行记录边界由 internal/source/multiline 包装器负责。本工具的定位是
+// 兼容保留的行切分逻辑，不再承担多行规则；多行记录和容器 CRI 的 P/F
+// 标记都不在本包范围内。
 //
-//   - 多行记录（Java 栈追踪、Python traceback、pretty-print JSON）：
-//     需要续行规则 + 静默超时共同判定边界。
-//   - 容器 CRI 的 P/F 标记：应该用日志自带的标记判断 partial 行，
-//     比自己猜换行可靠得多。
-//
-// 超长无换行行的保护由 Source 承担：logfile 源在读取窗口达到
+// 超长无换行行的保护由行源承担：logfile 源在读取窗口达到
 // max_line_bytes 仍找不到换行时返回 ErrLineTooLong，不会把无限增长的
-// 未闭合数据交给 Line。若其他 Source 直接向 Line 喂入未闭合数据，
-// 调用方需要自行限制长度。
+// 未闭合数据交给 Line。若其他调用方直接向 Line 喂入未闭合数据，
+// 需要自行限制长度。
 type Line struct {
-	// pending 是尚未闭合的尾部字节（可能是半条记录，也可能为空）。
+	// pending 是尚未闭合的尾部字节（可能是半行，也可能为空）。
 	pending []byte
 }
 
@@ -90,10 +84,12 @@ func (l *Line) Feed(data []byte) []Frame {
 	return out
 }
 
-// Pending 返回尚未闭合的尾部字节数，供测试和后续 pending_records 指标使用。
+// Pending 返回尚未闭合的尾部字节数，供本包的单元测试和兼容调用方检查。
+// 生产的 pending_records / pending_bytes 指标来自 multiline 包装器的未闭合记录，
+// 不是这个数字。
 //
 // 这个数字持续增长说明两种情况之一：源端在写超长行，
-// 或者写入方写了一条没有换行结尾的记录且不再继续——后者需要超时兜底。
+// 或者写入方写了一条没有换行结尾的半行且不再继续——后者需要超时兜底。
 func (l *Line) Pending() int {
 	return len(l.pending)
 }

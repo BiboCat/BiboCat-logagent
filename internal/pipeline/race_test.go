@@ -44,7 +44,7 @@ func TestConcurrentSnapshotHeartbeatRotationNoRace(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = src.Close() })
 
-	p := New(src, nopSink{}, newTracker(t), testLogger())
+	p := New(wrapForPipeline(t, src), nopSink{}, newTracker(t), testLogger())
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)

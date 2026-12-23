@@ -31,6 +31,11 @@ type Stats struct {
 	// 发生在 Source 内部，Pipeline 不应该维护第二份真相。
 	SourceRotations uint64
 	SourceGone      uint64
+
+	// PendingRecords 是包装器当前未闭合记录数（0/1）；
+	// PendingBytes 是该未闭合记录已缓冲的原始字节数。
+	PendingRecords int
+	PendingBytes   int64
 }
 
 // lagReporter 是 Source 可选实现的能力：报告“已写入但尚未被 Source
@@ -45,6 +50,12 @@ type lagReporter interface {
 // counterReporter 是 Source 可选实现的能力：报告轮转/路径消失计数。
 type counterReporter interface {
 	Counters() (rotations, gone uint64)
+}
+
+// pendingReporter 是包装器可选实现的能力：报告未闭合多行记录。
+// 它和 lag 分开：lag 可能未知，但 pending 字节数仍然可观察。
+type pendingReporter interface {
+	Pending() (records int, bytes int64)
 }
 
 // Snapshot 返回当前计数器的副本。可由 SIGUSR1 或测试随时调用。
@@ -64,6 +75,9 @@ func (p *Pipeline) Snapshot() Stats {
 	}
 	if cr, ok := p.src.(counterReporter); ok {
 		st.SourceRotations, st.SourceGone = cr.Counters()
+	}
+	if pr, ok := p.src.(pendingReporter); ok {
+		st.PendingRecords, st.PendingBytes = pr.Pending()
 	}
 	return st
 }
@@ -85,6 +99,8 @@ func (p *Pipeline) LogStats(trigger string) {
 		"records_read", st.RecordsRead,
 		"lag_bytes", st.LagBytes,
 		"lag_known", st.LagKnown,
+		"pending_records", st.PendingRecords,
+		"pending_bytes", st.PendingBytes,
 		"epoch_bumps", st.EpochBumps,
 		"send_failures", st.SendFailures,
 		"retry_failures", st.RetryFailures,

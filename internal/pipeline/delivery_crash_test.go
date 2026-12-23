@@ -18,6 +18,7 @@ import (
 	"logagent/internal/sink"
 	"logagent/internal/sink/recorder"
 	"logagent/internal/source/logfile"
+	"logagent/internal/source/multiline"
 	"logagent/internal/state"
 )
 
@@ -87,8 +88,13 @@ func TestDeliveryCrashHelper(t *testing.T) {
 		os.Exit(2)
 	}
 
-	p := New(src, sk, tr, testLogger())
-	p.SetDLQWriter(dlq.NewWriter(dlqDir, src.ID()))
+	wrapped, werr := multiline.New(src)
+	if werr != nil {
+		fmt.Fprintln(os.Stderr, "multiline.New:", werr)
+		os.Exit(1)
+	}
+	p := New(wrapped, sk, tr, testLogger())
+	p.SetDLQWriter(dlq.NewWriter(dlqDir, wrapped.ID()))
 
 	block := func() { pipelineCrashMarker(marker) }
 	switch hook {

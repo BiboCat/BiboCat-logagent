@@ -25,8 +25,9 @@ type StreamID string
 
 // Record 是一条已经从源端切分出来的、边界完整的日志记录。
 //
-// "边界完整"是硬要求：绝不能产出半条记录。半条记录的字节必须留在
-// Framer 的待处理缓冲里，等下一次读到数据再补齐（见 internal/frame）。
+// "边界完整"是硬要求：绝不能产出半条记录。未闭合的半行留在行源，
+// 未闭合的多行记录留在 multiline 包装器；只有记录边界确定后才交给
+// Pipeline。单行模式的一行就是一条记录。
 type Record struct {
 	// Stream 是来源流。
 	Stream StreamID `json:"stream"`
@@ -38,26 +39,29 @@ type Record struct {
 	// Offset 是这条记录在源中的起始字节偏移（相对于该 epoch 的起点）。
 	Offset uint64 `json:"offset"`
 
-	// Length 是 Data 的字节数，【不含】行分隔符。
+	// Length 是 Data 的字节数。
 	//
-	// 注意：Length 不是读取位置的推进量。CRLF 行的分隔符是 2 字节，
-	// 用 Length 推进会少 1 字节；推进量必须用 Width。
+	// 单行模式不含该行行尾；多行模式保留内部行尾，只去掉整条记录最后
+	// 一行的行尾。注意 Length 不是读取位置的推进量：用 Length 推进会
+	// 丢掉最后一行行尾，推进量必须用 Width。
 	Length int `json:"length"`
 
-	// Width 是这条记录在源中占用的原始字节数，【含】行分隔符。
+	// Width 是这条记录在源中占用的原始字节数，含所有行尾。
 	//
 	// 它同时是字节偏移的推进量：记录区间是 [Offset, Offset+Width)。
-	// 载荷里带 Width 之后，消费方才能区分 LF（1 字节分隔符）与
-	// CRLF（2 字节分隔符），从而逐字节还原源文件。
+	// Width-Length 是最后一行的行尾宽度（LF 为 1，CRLF 为 2）；内部行尾
+	// 已经包含在 Data 中。消费方据此逐字节还原源文件。
 	Width int `json:"width"`
 
-	// Data 是记录内容，不含行分隔符。
+	// Data 是记录内容。
 	//
-	// 允许包含非法 UTF-8 字节：落盘时由 sink.WireRecord 用 data_b64
-	// 保留原始字节，绝不静默替换成 U+FFFD。
+	// 单行模式去掉该行行尾；多行模式保留内部换行和内部 CRLF，只去掉整条
+	// 记录最后一行的行尾。允许包含非法 UTF-8 字节：落盘时由
+	// sink.WireRecord 用 data_b64 保留原始字节，绝不静默替换成 U+FFFD。
 	Data []byte `json:"data"`
 
-	// ReadAt 是 agent 读到它的时刻，不是日志行里的业务时间。
+	// ReadAt 是 agent 形成这条记录并把它交给 Pipeline 的时刻，不是
+	// 第一条日志行的读取时间，也不是业务时间。
 	//
 	// 追平积压时，ReadAt 会集中在恢复那一刻，因此永远不要把它当业务时间用。
 	// 真正的业务时间应该由 sink 侧从 Data 中解析（如果日志里带了）。
@@ -89,7 +93,7 @@ func (r Record) Key() Key {
 // End 返回这条记录之后的读取位置（即记录区间 [Offset, End)）。
 //
 // 优先用 Width：它包含 CRLF 的两个分隔字节。Width 为 0 时回退到
-// Length，兼容手工构造的历史记录（正常 Framer 产出的记录 Width > 0）。
+// Length，兼容手工构造的历史记录（正常记录源产出的记录 Width > 0）。
 func (r Record) End() uint64 {
 	width := r.Width
 	if width == 0 {

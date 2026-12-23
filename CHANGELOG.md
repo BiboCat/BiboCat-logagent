@@ -4,6 +4,91 @@
 
 ---
 
+## [0.2.2] - 2026-12-21
+
+### Added
+
+- 多行记录：`sources[].multiline` 支持 `start_pattern`（RE2，必填）和 `timeout_ms`
+  （省略时 2000ms，显式值必须 > 0）。匹配起始行开始新记录；未闭合记录中的非起始行作为
+  续行；无未闭合记录且不匹配的行、空行按单行/普通行处理。记录 `Data` 去掉整条记录最后
+  一行行尾、保留内部换行，`Width` 覆盖全部原始字节，`Offset` 为第一条行起始偏移，
+  `Length = len(Data)`，`ReadAt` 为记录形成并交给 Pipeline 的时刻；幂等键公式不变。
+- 静默超时：从最后一条完整物理行被读入开始计时，每条新完整行重置；没有换行符的半行不
+  参与计时、永不产出。超时只结束当前未闭合记录；超时不产生错误。普通 EOF 不是收尾
+  信号。超时后迟到的续行按新记录/单行记录处理，不拼回上一条。
+- 新增 `source.LineSource`（`NextLines`，完整物理行、宽度、起始 offset、结束 cursor、
+  稳定 `PositionKey`）与 `source.RecordSource`（记录批次）契约；`logfile.Source`
+  实现行级接口并保留 `Next` 兼容适配；Pipeline 改为只消费完整记录批次，不再使用
+  `frame.Line` 按换行切分源数据。单行模式和多行模式都经过同一个包装器。
+- 新包 `internal/source/multiline`：单行/多行规则、超时状态机、记录批次、旧 epoch
+  收尾与 `ErrReset` 延迟、生命周期/`EpochStarter`/lag/counter 转发。包装器不持锁阻塞
+  在行源等待中，心跳/SIGUSR1 可安全读取 pending/lag 快照。
+- 超时边界持久化：`<state_dir>/multiline/<sha256(StreamID)>.json`，目录 `0700`、
+  文件 `0600`、真实目录/普通文件/非符号链接/属主校验；文件含版本、stream、CRC32C 和
+  稳定边界键列表（当前至多一个条目）。只在返回批次包含“由静默超时结束”的记录时写入，
+  先同目录临时文件 → 完整写入 → fsync → rename → 目录 fsync，再交给 Pipeline；写/读/
+  校验失败不返回该批、不 ack、退出码 1。`StartEpoch` 在旧 epoch 记录确认后清理旧边界。
+  边界文件不是 ack，不推动 `state.log`。
+- 稳定边界键使用文件身份 `(dev, ino)` + 行结束 offset，不使用随文件增长变化的 head 指纹；
+  `source.Cursor` 与 `state.log` 格式/schema 保持 `1` 不变。
+- 指标：心跳和 SIGUSR1 新增 `pending_records`（包装器未闭合记录数，0/1）和
+  `pending_bytes`（未闭合记录已缓冲原始字节数）；`lag_bytes` 包含源未读、包装器已读入
+  未交付字节和 Pipeline 在途字节，源侧未知时整体保持 `lag_known=false`；`records_read`
+  按交给 Pipeline 的记录数、`bytes_read` 按记录 `Width` 之和计；`source_rotations` /
+  `source_gone` 经包装器转发。
+- 配置：`sources[].multiline` 结构与校验（非法正则/空 pattern/显式 timeout <= 0/未知
+  字段拒绝），`--check` 仍无任何文件系统副作用。示例配置增加多行示例。
+- 测试：新增 M-01～M-31 对应的行接口、单行/多行分组、超时/半行/迟到续行/入口超时、
+  CRLF/字段/Key、max_line_bytes、轮转/截断、边界文件格式/权限/损坏/失败、稳定键 head
+  增长、取消、指标与 `--check` 用例；新增 H13 真实超时边界 + kill -9 恢复子进程测试，
+  以及决策 A 无边界重启重放测试。
+- 真实进程测试覆盖：多行分组与超时边界落盘、单行模式不创建 multiline 目录、多行启动
+  准备目录、非法正则 `--check` 退出码 1 且无副作用。
+
+### Changed
+
+- Pipeline 输入从 `source.Source` 改为 `source.RecordSource`；交付、重试、逐条隔离、
+  DLQ 和退出码语义不变，`state.Batch.From/To/Offset` 按最后一条返回记录的 `End` 与
+  `Width` 计算。
+- 记录切分从 Pipeline 移到 `multiline` 包装器；`internal/frame` 保留行切分工具和既有
+  行为测试，但 Pipeline 不再使用它。
+- 正式启动仅在配置了 `multiline` 时准备并校验 `<state_dir>/multiline/`；单行模式不
+  创建、不校验、不读取、不删除边界文件。`--check` 始终不产生文件系统副作用。
+- 文档：`README.md`、`docs/architecture.md`、示例配置更新为 v0.2.2 行为；
+  `docs/requirements.md` 保持只写需求，不写入本版进展或计划。
+- 版本号更新为 `0.2.2`（`internal/version.Version`、Makefile 默认值与 CI 构建参数）。
+
+### Upgrade notes
+
+- `state.log` schema 仍为 1，旧状态文件可直接加载，无迁移。旧配置没有 `multiline` 时
+  行为按单行模式保持，且不会创建 `<state_dir>/multiline/`。
+- 旧配置开启 `multiline` 后，正式启动会创建并校验 `<state_dir>/multiline/`
+  （缺失时 `durable.EnsureDir` 创建为 `0700`；已有目录必须真实、非符号链接、`0700`、
+  当前运行用户属主，否则启动失败、退出码 1，不自动 chmod）。`--check` 不创建目录。
+- 边界文件在第一次由静默超时结束的批次时才创建；单行模式忽略外部遗留的边界文件。
+  配置变更不是热重载；修改多行规则/`timeout_ms` 可能改变未确认数据的切法。
+- 边界文件只保留最新一条：崩溃恢复保证覆盖正常崩溃和 `state.log` 末尾撕裂/最多回到
+  最后一条 ack；若 `state.log` 损坏回退跨过已被覆盖的旧边界，重放切法和幂等键可能
+  变化。外部删除边界文件与“尚未保存边界”不可区分，不在崩溃恢复保证范围内。
+
+### Known limitations
+
+- 超时按 agent 实际观察时间计算，进程停止/崩溃/停机期间的时间不计入；重启后没有已保存
+  边界时从确认位置重放并重新计时，停机期间写入的续行可能并入重新形成的记录。旧边界
+  仍用于恢复已经切出的记录。
+- 投递阻塞（含 sink 重试）期间包装器不会被调用，超时、轮转发现和源端 lag 刷新延迟到
+  恢复后补做；恢复调用时若已超过超时，先收尾并返回旧记录，不先读取新行。该窗口内的
+  多轮轮转仍不保证。
+- 旧 epoch 记录在 `ErrReset` / `ErrTruncated` 之前先交付；读后身份确认失效的当前批次
+  作废，不按旧 epoch 交付。未闭合的半行永不产出。
+- 多行仅支持起始行模式 + 静默超时；不支持 continuation pattern、negate、内置预设、
+  `max_lines`、多源/glob、CRI、journald、网络 push、HTTP sink、systemd、metrics endpoint、
+  完整 WAL、热重载、state 目录进程锁、DLQ 清理/回放。
+- 非 Linux 平台没有 `(dev, ino)` 身份时，多行模式遇到空稳定键失败关闭；单行模式不受
+  影响。生产目标仍为 Linux。
+- `max_line_bytes` 限制整条多行记录；超限永久错误，不截断、不拆条。`ReadAt` 是记录形成
+  并交给 Pipeline 的时间，不是业务时间。
+
 ## [0.2.1] - 2026-12-19
 
 ### Added

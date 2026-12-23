@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"regexp"
 )
 
 // ErrInvalid 表示配置校验失败。调用方可用 errors.Is 判断。
@@ -61,6 +62,30 @@ type SourceConfig struct {
 	// Path 是日志文件路径。当前只支持单个具体文件；
 	// glob（/var/log/app/*.log）尚未支持。
 	Path string `json:"path"`
+
+	// Multiline 可选。缺省时是单行模式：一行一条记录。
+	Multiline *MultilineConfig `json:"multiline,omitempty"`
+}
+
+// MultilineConfig 描述多行记录规则。
+//
+// 第一版只有“起始行模式 + 静默超时”：不提供 continuation pattern、
+// negate 或内置预设。TimeoutMS 用指针区分“省略”与“显式 0”。
+type MultilineConfig struct {
+	StartPattern string `json:"start_pattern"`
+	TimeoutMS    *int   `json:"timeout_ms,omitempty"`
+}
+
+// DefaultMultilineTimeoutMS 是省略 timeout_ms 时的默认静默超时（毫秒）。
+const DefaultMultilineTimeoutMS = 2000
+
+// EffectiveTimeoutMS 返回生效的静默超时；省略时使用默认值。
+// 显式非法值由 Validate 拒绝。
+func (m *MultilineConfig) EffectiveTimeoutMS() int {
+	if m == nil || m.TimeoutMS == nil {
+		return DefaultMultilineTimeoutMS
+	}
+	return *m.TimeoutMS
 }
 
 // SinkConfig 描述下游。
@@ -155,6 +180,20 @@ func (c *Config) Validate() error {
 	for i, s := range c.Sources {
 		if s.Path == "" {
 			return fmt.Errorf("%w: sources[%d].path is required", ErrInvalid, i)
+		}
+		if s.Multiline != nil {
+			if s.Multiline.StartPattern == "" {
+				return fmt.Errorf("%w: sources[%d].multiline.start_pattern is required",
+					ErrInvalid, i)
+			}
+			if _, err := regexp.Compile(s.Multiline.StartPattern); err != nil {
+				return fmt.Errorf("%w: sources[%d].multiline.start_pattern is not a valid RE2 regex: %v",
+					ErrInvalid, i, err)
+			}
+			if s.Multiline.TimeoutMS != nil && *s.Multiline.TimeoutMS <= 0 {
+				return fmt.Errorf("%w: sources[%d].multiline.timeout_ms must be > 0",
+					ErrInvalid, i)
+			}
 		}
 	}
 

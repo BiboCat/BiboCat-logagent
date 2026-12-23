@@ -1,8 +1,8 @@
-// Package pipeline 是唯一的编排者：把 源 → 切分 → 投递 → 确认 串起来。
+// Package pipeline 是唯一的编排者：把 源（记录批次） → 投递 → 确认 串起来。
 //
 // 整个崩溃一致性的秘密就在 Run 里那一小段：
 //
-//	read → frame → deliver（重试 / 逐条隔离 / DLQ）→ state.Acknowledge
+//	read records → deliver（重试 / 逐条隔离 / DLQ）→ state.Acknowledge
 //
 // 顺序绝不能变。把 Acknowledge 提到记录有归宿（sink 成功或永久失败已
 // fsync 进 DLQ）之前，就是丢数据（不变量 I1）。这也是为什么 State 包
@@ -18,7 +18,6 @@ import (
 	"sync"
 	"time"
 
-	"logagent/internal/frame"
 	"logagent/internal/record"
 	"logagent/internal/sink"
 	"logagent/internal/source"
@@ -32,7 +31,7 @@ const defaultResumeRetryInterval = 200 * time.Millisecond
 
 // Pipeline 编排一个流的采集。
 type Pipeline struct {
-	src source.Source
+	src source.RecordSource
 	snk sink.Sink
 	st  *state.Tracker
 	log *slog.Logger
@@ -56,8 +55,8 @@ type Pipeline struct {
 	testAfterDLQWrite   func()
 }
 
-// New 创建 Pipeline。
-func New(src source.Source, snk sink.Sink, st *state.Tracker, log *slog.Logger) *Pipeline {
+// New 创建 Pipeline。src 是记录批次源：单行和多行都经包装器走同一条路径。
+func New(src source.RecordSource, snk sink.Sink, st *state.Tracker, log *slog.Logger) *Pipeline {
 	return &Pipeline{
 		src:                 src,
 		snk:                 snk,
@@ -155,20 +154,12 @@ func (p *Pipeline) Run(ctx context.Context) error {
 	epoch := pos.Epoch
 	offset := pos.Offset
 
-	fr := &frame.Line{}
-
 	for {
 		if ctx.Err() != nil {
 			return nil
 		}
 
-		data, next, err := p.src.Next(ctx)
-		if err == nil && len(data) > 0 {
-			p.addBytes(len(data))
-			// 从 Next 返回起，这批数据就已经离开源端、但还没有被
-			// sink 确认；在 ack 成功之前它必须继续计入 lag。
-			p.addInFlight(len(data))
-		}
+		entries, err := p.src.NextRecords(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
@@ -176,8 +167,8 @@ func (p *Pipeline) Run(ctx context.Context) error {
 
 			switch {
 			case errors.Is(err, source.ErrReset), errors.Is(err, source.ErrTruncated):
-				// 运行中发生轮转/截断。Source 已经确保旧 fd 被读到
-				// 连续 drain 窗口没有新字节，才返回这个错误。
+				// 运行中发生轮转/截断。包装器已经把旧 epoch 已形成的
+				// 完整记录交给 Pipeline 并确认；这里只需切到新 epoch。
 				// 文件源通过 StartEpoch 明确给出新文件起点；先把新
 				// cursor 落盘，再读取，避免重启后按当前 path 跳过 B。
 				p.log.Warn("source rotated or truncated mid-stream; starting a new epoch",
@@ -192,8 +183,6 @@ func (p *Pipeline) Run(ctx context.Context) error {
 				epoch = pos.Epoch
 				offset = pos.Offset
 				from = pos.Cursor
-				// 旧文件里未闭合的半条记录必须丢弃：它属于旧 epoch。
-				fr = &frame.Line{}
 				continue
 
 			case errors.Is(err, source.ErrSourceGone):
@@ -201,7 +190,7 @@ func (p *Pipeline) Run(ctx context.Context) error {
 				return fmt.Errorf("pipeline: source is gone: %w", err)
 
 			case errors.Is(err, source.ErrLineTooLong):
-				// 单条记录超过 max_line_bytes。故意停下来报清楚原因，
+				// 记录超过 max_line_bytes。故意停下来报清楚原因，
 				// 而不是静默截断——截断会产出内容错误的记录，
 				// 还占一个正常的位置键，事后极难发现。
 				return fmt.Errorf(
@@ -212,36 +201,41 @@ func (p *Pipeline) Run(ctx context.Context) error {
 				return fmt.Errorf("pipeline: read %s: %w", stream, err)
 			}
 		}
-
-		frames := fr.Feed(data)
-		p.addRecords(len(frames))
-		if len(frames) == 0 {
-			// 只拿到半条记录（结尾没有换行）。
-			//
-			// 这里既不能产出记录，也不能推进位置：那半条记录的字节
-			// 还没有对应的完整记录，下一次读会把它们补齐。
-			// 如果在这里推进位置，重启后会从半条记录的中间开始读，
-			// 产出一条被截断的垃圾记录。
-			continue
+		if len(entries) == 0 {
+			return fmt.Errorf("pipeline: %s: source returned an empty record batch", stream)
 		}
 
-		batch := make([]record.Record, 0, len(frames))
+		batch := make([]record.Record, 0, len(entries))
 		off := offset
+		var width int
 		now := time.Now().UTC()
-		for _, f := range frames {
+		for _, entry := range entries {
+			if entry.Width <= 0 || entry.End == "" {
+				return fmt.Errorf(
+					"pipeline: %s: invalid record batch entry (width=%d, end=%q)",
+					stream, entry.Width, entry.End)
+			}
 			batch = append(batch, record.Record{
 				Stream: stream,
 				Epoch:  epoch,
 				Offset: off,
-				Length: len(f.Data),
-				Width:  f.Width,
-				Data:   f.Data,
+				Length: len(entry.Data),
+				Width:  entry.Width,
+				Data:   entry.Data,
 				ReadAt: now,
 			})
-			// 用 Width（含分隔符）而不是 Length+1：
-			// 遇到 CRLF 时后者会产生 1 字节漂移，破坏不变量 I4。
-			off += uint64(f.Width)
+			// 用 Width（含行尾）而不是 Length+1：遇到 CRLF/多行时，
+			// 后者会产生偏移漂移，破坏不变量 I4。
+			off += uint64(entry.Width)
+			width += entry.Width
 		}
+		next := entries[len(entries)-1].End
+
+		p.addRecords(len(batch))
+		p.addBytes(width)
+		// 从 NextRecords 返回起，这批记录就已经离开包装器、但还没有被
+		// sink 确认；在 ack 成功之前它必须继续计入 lag。
+		p.addInFlight(width)
 
 		// 【顺序不能变】整批记录都有归宿（sink 成功或永久失败已持久化进
 		// DLQ）之后，才推进位置（不变量 I1）。重试、逐条隔离与 DLQ 的
@@ -260,7 +254,7 @@ func (p *Pipeline) Run(ctx context.Context) error {
 			}
 			return err
 		}
-		p.clearInFlight(len(data))
+		p.clearInFlight(width)
 		p.markAck()
 		if p.testAfterAck != nil {
 			p.testAfterAck()

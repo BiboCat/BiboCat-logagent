@@ -51,6 +51,23 @@ func (s *helperSource) Next(ctx context.Context) ([]byte, source.Cursor, error) 
 	}
 }
 
+func (s *helperSource) NextRecords(ctx context.Context) ([]source.RecordEntry, error) {
+	switch s.mode {
+	case "source":
+		fmt.Fprintln(os.Stdout, "BLOCKED")
+		select {}
+	case "sink-write", "retry":
+		return []source.RecordEntry{{
+			Data:  []byte("hello"),
+			Width: len("hello\n"),
+			End:   "c1",
+		}}, nil
+	default:
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+}
+
 // helperSink 按 mode 模拟阻塞的 Write / Close。
 type helperSink struct{ mode string }
 

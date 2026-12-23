@@ -37,6 +37,9 @@ type fakeSource struct {
 	rotations uint64
 	gone      uint64
 
+	pendingRecords int
+	pendingBytes   int64
+
 	// 测试用：让 LagBytes 阻塞，验证 Run 返回前会 join heartbeat。
 	lagEntered chan struct{}
 	lagRelease chan struct{}
@@ -74,6 +77,55 @@ func (f *fakeSource) Next(ctx context.Context) ([]byte, source.Cursor, error) {
 	return nil, "", ctx.Err()
 }
 
+// NextRecords 把每个 fakeStep 按行切成记录，模拟单行包装器的输出，
+// 让既有 Pipeline 投递测试的期望保持不变。
+func (f *fakeSource) NextRecords(ctx context.Context) ([]source.RecordEntry, error) {
+	f.mu.Lock()
+	if f.idx < len(f.steps) {
+		st := f.steps[f.idx]
+		f.idx++
+		f.mu.Unlock()
+		if st.err != nil {
+			return nil, st.err
+		}
+		entries, err := fakeRecordEntries(st.data, st.cur)
+		if err != nil {
+			return nil, err
+		}
+		return entries, nil
+	}
+	f.mu.Unlock()
+
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func fakeRecordEntries(data []byte, cur source.Cursor) ([]source.RecordEntry, error) {
+	var entries []source.RecordEntry
+	for len(data) > 0 {
+		i := bytes.IndexByte(data, '\n')
+		if i < 0 {
+			return nil, errors.New("fake source: partial line")
+		}
+		raw := data[:i+1]
+		content := raw[:i]
+		if len(content) > 0 && content[len(content)-1] == '\r' {
+			content = content[:len(content)-1]
+		}
+		entries = append(entries, source.RecordEntry{
+			Data:   append([]byte(nil), content...),
+			Width:  len(raw),
+			End:    cur,
+			EndKey: source.PositionKey("key:" + string(cur)),
+		})
+		data = data[i+1:]
+	}
+	if len(entries) == 0 {
+		return nil, errors.New("fake source: empty step")
+	}
+	return entries, nil
+}
+
 func (f *fakeSource) Close() error { return nil }
 
 func (f *fakeSource) LagBytes() (int64, bool) {
@@ -95,6 +147,12 @@ func (f *fakeSource) Counters() (uint64, uint64) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.rotations, f.gone
+}
+
+func (f *fakeSource) Pending() (int, int64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.pendingRecords, f.pendingBytes
 }
 
 func (f *fakeSource) resumeCount() int {
@@ -548,6 +606,34 @@ func TestSnapshotLagKnownDistinguishesUnknownFromZero(t *testing.T) {
 	st = p.Snapshot()
 	if !st.LagKnown || st.LagBytes != 0 {
 		t.Fatalf("可信的 0 lag = %d/%v，期望 0/true", st.LagBytes, st.LagKnown)
+	}
+}
+
+// TestSnapshotReportsPendingFromWrapper 锁定 pending_records/pending_bytes
+// 的透传与心跳字段：包装器缓冲与 lag 是分开的口径。
+func TestSnapshotReportsPendingFromWrapper(t *testing.T) {
+	const stream = record.StreamID("s")
+	src := newFakeSource(stream)
+	src.lag = 5
+	src.hasLag = true
+	src.pendingRecords = 1
+	src.pendingBytes = 20
+
+	var buf bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	p := New(src, newFakeSink(), newTracker(t), log)
+
+	st := p.Snapshot()
+	if st.PendingRecords != 1 || st.PendingBytes != 20 {
+		t.Fatalf("pending = (%d,%d)，期望 (1,20)", st.PendingRecords, st.PendingBytes)
+	}
+	if !st.LagKnown || st.LagBytes != 5 {
+		t.Fatalf("lag = %d/%v，期望 5/true", st.LagBytes, st.LagKnown)
+	}
+	p.LogStats("sigusr1")
+	out := buf.String()
+	if !strings.Contains(out, "pending_records=1") || !strings.Contains(out, "pending_bytes=20") {
+		t.Fatalf("心跳应输出 pending 字段：%s", out)
 	}
 }
 

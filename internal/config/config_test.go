@@ -163,3 +163,81 @@ func TestLoadRejectsMultipleSources(t *testing.T) {
 		t.Fatalf("错误信息应定位到 sources 字段，实际 %v", err)
 	}
 }
+
+func TestLoadMultilineDefaults(t *testing.T) {
+	const withMultiline = `{"instance_id":"web-01","state_dir":"/tmp/s","sources":[{"path":"/var/log/app.log","multiline":{"start_pattern":"^\\d{4}-"}}],"sink":{"type":"stdout"}}`
+	cfg, err := Load(writeTemp(t, []byte(withMultiline)))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	mc := cfg.Sources[0].Multiline
+	if mc == nil {
+		t.Fatal("multiline 未加载")
+	}
+	if mc.TimeoutMS != nil {
+		t.Fatalf("省略 timeout_ms 时不应填入指针：%v", *mc.TimeoutMS)
+	}
+	if mc.EffectiveTimeoutMS() != DefaultMultilineTimeoutMS || mc.EffectiveTimeoutMS() != 2000 {
+		t.Fatalf("默认 timeout = %d，期望 2000", mc.EffectiveTimeoutMS())
+	}
+}
+
+func TestLoadSingleLineHasNilMultiline(t *testing.T) {
+	cfg, err := Load(writeTemp(t, []byte(minimal)))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Sources[0].Multiline != nil {
+		t.Fatalf("旧配置不应隐式开启多行：%+v", cfg.Sources[0].Multiline)
+	}
+}
+
+func TestLoadExplicitMultilineTimeout(t *testing.T) {
+	const cfgJSON = `{"instance_id":"web-01","state_dir":"/tmp/s","sources":[{"path":"/a.log","multiline":{"start_pattern":"^S","timeout_ms":100}}],"sink":{"type":"stdout"}}`
+	cfg, err := Load(writeTemp(t, []byte(cfgJSON)))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got := cfg.Sources[0].Multiline.EffectiveTimeoutMS(); got != 100 {
+		t.Fatalf("timeout = %d，期望 100", got)
+	}
+}
+
+func TestLoadRejectsInvalidMultiline(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "empty pattern",
+			body: `{"instance_id":"web","state_dir":"/tmp/s","sources":[{"path":"/a.log","multiline":{"start_pattern":""}}],"sink":{"type":"stdout"}}`,
+		},
+		{
+			name: "invalid regex",
+			body: `{"instance_id":"web","state_dir":"/tmp/s","sources":[{"path":"/a.log","multiline":{"start_pattern":"["}}],"sink":{"type":"stdout"}}`,
+		},
+		{
+			name: "zero timeout",
+			body: `{"instance_id":"web","state_dir":"/tmp/s","sources":[{"path":"/a.log","multiline":{"start_pattern":"^S","timeout_ms":0}}],"sink":{"type":"stdout"}}`,
+		},
+		{
+			name: "negative timeout",
+			body: `{"instance_id":"web","state_dir":"/tmp/s","sources":[{"path":"/a.log","multiline":{"start_pattern":"^S","timeout_ms":-1}}],"sink":{"type":"stdout"}}`,
+		},
+		{
+			name: "unknown multiline field",
+			body: `{"instance_id":"web","state_dir":"/tmp/s","sources":[{"path":"/a.log","multiline":{"start_pattern":"^S","negate":true}}],"sink":{"type":"stdout"}}`,
+		},
+		{
+			name: "continuation pattern not supported",
+			body: `{"instance_id":"web","state_dir":"/tmp/s","sources":[{"path":"/a.log","multiline":{"start_pattern":"^S","continuation_pattern":"^ "}}],"sink":{"type":"stdout"}}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := Load(writeTemp(t, []byte(tc.body))); !errors.Is(err, ErrInvalid) {
+				t.Fatalf("应返回 ErrInvalid，实际 %v", err)
+			}
+		})
+	}
+}

@@ -21,7 +21,7 @@ Linux 单机日志采集 agent。从**可重放的本地源**读日志，切分�
 | **源**（source）     | 日志从哪里来。本项目只接受**可重放**的源                          |
 | **流**（stream）     | 一个有独立读取位置的字节序列，用 `StreamID` 标识                  |
 | **游标**（cursor）    | 「读到哪儿了」的不透明标记，由源自己解释，内核不解析                      |
-| **记录**（record）    | 从流中切分出来的、边界完整的一条日志（当前版本按行切分；多行记录尚未支持）          |
+| **记录**（record）    | 从流中切分出来的、边界完整的一条日志；单行模式一行一条，多行模式按起始行模式和静默超时组成          |
 | **`epoch`**       | 位置语义的代际编号。源被轮转 / 截断 / inode 复用时自增               |
 | **幂等键**           | `(StreamID, Epoch, Offset, Length)` 四元组的摘要，用于去重 |
 | **水位**（watermark） | 一个进度值。本项目有两个：读取水位、确认水位                          |
@@ -70,20 +70,103 @@ make chaos-full
 `sink.type` 是必填项。`stdout` 不提供持久化保证，适合调试或交给 journald；
 要求 agent 侧确认落盘的场景请显式选 `file` / `recorder`。
 
+多行配置示例（省略 `multiline` 就是单行模式）：
+
+```json
+{
+  "instance_id": "web-01",
+  "state_dir": "/var/lib/logagent",
+  "sources": [
+    {
+      "path": "/var/log/app/app.log",
+      "multiline": {
+        "start_pattern": "^\\d{4}-\\d{2}-\\d{2}",
+        "timeout_ms": 2000
+      }
+    }
+  ],
+  "sink": { "type": "stdout" }
+}
+```
+
+`start_pattern` 必填，按 RE2 编译；`timeout_ms` 省略时为 `2000`，显式值必须大于 0。
+配置和 `--check` 都会校验正则；本版不提供 continuation pattern、negate、内置预设或
+热重载。
+
 ---
 
-## 当前版本限制（v0.2.1）
+## 当前版本限制（v0.2.2）
 
-当前版本只支持**单源、单流、按行**采集一个具体文件。文件源使用 Linux inotify
-提前唤醒，并以 200ms 轮询兜底：
+当前版本只支持**单源、单流**采集一个具体文件，支持单行记录和“起始行模式＋静默超时”
+的多行记录。文件源使用 Linux inotify 提前唤醒，并以 200ms 轮询兜底：
 
-- 不支持多源、glob、多行记录、HTTP sink；
+- 不支持多源、glob、容器 CRI、journald、网络 push、HTTP sink、systemd 运维化；
 - 不提供 metrics endpoint；自监控以每分钟心跳与 `SIGUSR1` 即时快照的日志形式导出；
 - 状态目录没有进程锁，`instance_id` 只来自配置（不落盘），`state.log` 没有压实；
+- 不提供完整 WAL、组提交、配置热重载；`state.log` 的 `schema` 仍为 1；
 - DLQ 只追加，不自动清理、不自动轮转、不设保留期、不自动回放，也不提供回放工具；
-  磁盘增长由运维负责。
+  磁盘增长由运维负责；
+- 多行只支持起始行模式 + 静默超时，不支持 continuation pattern、negate、`max_lines`
+  或内置多行预设。
 
-### 投递端保证（v0.2.1）
+### 多行记录与超时边界（v0.2.2）
+
+数据流固定为：**文件 → 原始行源 → 多行包装器 → Pipeline（攒批/投递/重试/DLQ/ack）
+→ sink**。原始行源只返回完整物理行和位置，不认识多行规则；单行模式和多行模式都经过
+同一个包装器，Pipeline 只消费完整记录批次。
+
+- **起始规则**：匹配 `start_pattern` 的行开始一条新记录；当前有未闭合记录时，不匹配的
+  行作为续行追加；当前没有未闭合记录且不匹配的行作为单行记录立即产出；空行按普通行处理。
+  匹配目标是去掉行尾（包括 CRLF 的 `\r`）的行内容，原始字节仍原样保留。
+- **记录字段**：`Offset` 是第一条行起始偏移；`Width` 是整条记录的原始跨度（含内部和最后
+  一行行尾）；`Data` 去掉整条记录最后一行行尾、保留内部换行；`Length = len(Data)`；
+  `ReadAt` 是记录形成并交给 Pipeline 的时刻。幂等键公式仍为
+  `(StreamID, Epoch, Offset, Length)`。
+- **静默超时**：从最后一条完整行被读入开始计时，每条新完整行重置计时。没有换行符的半行
+  不参与计时、永远不产出。超时只结束当前未闭合记录；超时后迟到的续行按新记录或单行记录
+  处理。普通读取到文件末尾（EOF）不是收尾信号，最后一条未闭合记录要等超时、下一条起始行
+  或 epoch 切换。
+- **轮转/截断**：多行记录不能跨 epoch。检测到 rename 轮转、copytruncate 或就地改写时，
+  包装器先返回旧 epoch 已形成的完整记录，确认后再向上传播 `ErrReset` / `ErrTruncated`；
+  drain 窗口与静默超时谁先到就按谁收尾，不能把新文件内容拼到旧记录后面。
+- **超时边界持久化**：每个流一个 `<state_dir>/multiline/<sha256(StreamID)>.json`，目录
+  `0700`、文件 `0600`，只在要返回的批次包含“由静默超时结束”的记录时写入，先原子替换
+  （临时文件 → fsync → rename → 目录 fsync）再交给 Pipeline。文件包含格式版本、stream、
+  CRC32C 和稳定边界键列表；当前规则下至多一个条目，每次超时批次覆盖整个文件，不累积历史。
+  多个进程共用同一个 `state_dir` 仍不受支持。
+- **恢复**：启动时先加载并校验边界，再调用源 `Resume`。重放时某行结束位置与保存的边界
+  精确匹配，就在该行后收尾当前记录，即使下一行看起来是续行也不合并。边界文件缺失视为
+  “还没有保存过切点”，是正常情况；文件损坏、版本/stream/CRC 不匹配、读取或写入/fsync
+  失败都是永久错误，退出码 1，不 ack 该批次。边界文件不是 ack，不推动 `state.log` 水位；
+  `StartEpoch` 在旧 epoch 记录确认后清掉旧边界。
+- **单行模式**：不创建、不校验 `<state_dir>/multiline/`，也不读取或匹配旧边界文件。
+  只有配置了 `multiline` 时，正式启动才准备并校验该目录；`--check` 始终不产生文件系统
+  副作用。
+- **停机/崩溃时间不计超时**：静默超时只按 agent 实际观察时间计算。重启后没有已保存边界时，
+  从 `state.log` 的确认位置重放并重新计时，停机期间写入的续行可能并入重新形成的记录；
+  崩溃前已经落盘的超时边界仍然用于恢复已经切出的记录。进程停止、崩溃或停机期间的时间
+  不计入；同一进程内 sink 重试/投递阻塞的时间会在恢复调用时补做，超过超时则先收尾并返回，
+  新数据在下一次调用读取。
+- **取消**：SIGTERM / context 取消不强制把未闭合记录或缓冲刷成新记录，也不为尚未有归宿的
+  记录推进水位；已经在途且整批都有归宿（sink 成功，或永久失败记录已写入 DLQ）的一批仍按
+  v0.2.1 规则完成确认，然后从最后一次确认位置重读。5 秒退出总预算仍覆盖 source/sink/DLQ
+  关闭和新增的边界写入路径。
+- **指标**：心跳和 `SIGUSR1` 同时输出 `pending_records`（包装器当前未闭合记录数，0/1）
+  与 `pending_bytes`（该记录已缓冲的原始字节数）。`lag_bytes` 包含源未读、包装器已读入
+  但尚未交给 Pipeline 的字节、以及 Pipeline 在途字节，三者不重复计数；源侧无法取得可信
+  lag 时仍输出 `lag_known=false` / `lag_bytes=-1`，不能拿 pending 字节伪装成已知。
+  `records_read` 按交给 Pipeline 的记录数计，`bytes_read` 按这些记录的 `Width` 之和计；
+  `source_rotations` / `source_gone` 经包装器转发。本版仍不新增 metrics endpoint。
+- **限制**：`max_line_bytes` 限制整条多行记录的原始字节（单条物理行也受同一上限约束）；
+  超限是永久错误，不截断、不自动拆条。多行只支持“起始行模式+静默超时”；不新增 source /
+  sink 类型，也不提供跨平台多行恢复保证（生产目标 Linux，稳定边界键使用
+  `(dev, ino, offset)`）。
+- **已知边界**：超时边界只保护超时切分；由下一条起始行、轮转、epoch 切换决定的边界不
+  需要持久化。边界文件只保留最新一条，崩溃恢复保证覆盖正常崩溃和 `state.log` 末尾撕裂/
+  最多回到最后一条 ack；若 `state.log` 损坏回退跨过已被覆盖的旧边界，重放切法和幂等键
+  可能变化。外部删除边界文件与“尚未保存边界”不可区分，不在崩溃恢复保证范围内。
+
+### 投递端保证
 
 - **sink 暂时失败不再退出**：`Retryable` / `Backoff` 在进程内退避重试，不设最大
   重试次数，不推进水位；退避从约 200ms 起逐次翻倍、封顶约 30s，`Backoff` 的
@@ -148,14 +231,21 @@ make chaos-full
   已经不在磁盘上的文件无法恢复。
 - **drain 窗口与多轮转**：A→B→C 的完整记录按发现顺序送达；崩溃恢复保证的是已写入
   交接日志的文件，不包含“尚未被发现”的边界。
-- **投递阻塞会延长源端窗口**：源端的轮转发现与交接登记只在 `Next` 调用时发生。
-  sink 重试（以及任何投递阻塞）期间不调用 `Next`，期间发生的多轮轮转可能跳过未登记
-  的中间文件，源端 lag 也不会刷新。该窗口在 v0.2.0 源端实现中已经存在，v0.2.1 的
-  无限重试会把它延长到 sink 恢复为止；本版不改变源端轮转、drain、inotify 机制，
-  也不承诺这段期间的多轮轮转不丢；当前批次和已读出的 in-flight 字节仍按本版规则
-  保证不丢。
+- **投递阻塞会延长源端窗口**：源端的轮转发现与交接登记只在 `NextLines` /
+  `NextRecords` 调用时发生（包装器不会在 `NextRecords` 之外后台运行）。sink 重试
+  （以及任何投递阻塞）期间不调用包装器，期间发生的多轮轮转可能跳过未登记的中间文件，
+  超时、轮转发现和源端 lag 刷新都会延迟到恢复后补做；当前批次和已读出的 in-flight
+  字节仍按本版规则保证不丢，但不承诺这段期间的多轮轮转不丢。
 - 需求文档仍保留“任何轮转不得造成数据丢失”的要求，不因当前实现没做到而把需求降级；
   当前实现与需求之间的差距以本节和 [CHANGELOG](CHANGELOG.md) 为准。
+
+从 v0.2.1 升级：`state.log` 的 schema 仍为 1，可直接读取，不需要迁移。不含
+`multiline` 的旧配置继续按单行模式工作，并且不会创建、校验或读取
+`<state_dir>/multiline/`。开启 `multiline` 只影响之后读取的数据；配置变更不是热重载，
+重启后按新配置生效，修改多行规则可能改变未确认数据的切法。旧配置升级后若添加
+`multiline`，首次启动会创建并校验 `<state_dir>/multiline/`（`0700`、当前用户属主、
+非符号链接，否则启动失败、退出码 1）；边界文件在第一次由静默超时结束的批次时才创建。
+外部的旧边界文件在单行模式下会被忽略，切换回多行时重新参与恢复匹配。
 
 从 v0.2.0 升级：`state.log` 的 schema 仍为 1，可直接读取；首次启动（或 DLQ 目录
 尚不存在时）会创建 `<state_dir>/dlq/` 并做校验/探针。如果运维预先创建了该目录，
@@ -175,9 +265,10 @@ cmd/logagent/          入口：配置、装配、信号、退出码
 internal/
   config/              配置结构与校验（JSON，零第三方依赖）
   record/              Record + 幂等键（叶子包，不依赖任何内部包）
-  frame/               字节流 → 记录
-  source/              Source 接口 + 不透明 Cursor + 错误语义
-    logfile/           日志文件源（轮转交接、身份查找、inotify）
+  frame/               兼容保留的行切分工具（Pipeline 已不再按换行切分）
+  source/              Source/LineSource/RecordSource 接口 + Cursor + 稳定 PositionKey + 错误语义
+    logfile/           日志文件源（物理行接口、轮转交接、身份查找、inotify）
+    multiline/         多行包装器（起始规则、静默超时、超时边界持久化）
   sink/                Sink 接口 + Idempotency + Failure 分类
     stdout/            标准输出
     recorder/          诚实记录器（不去重，测试用）
@@ -185,14 +276,15 @@ internal/
   state/               唯一有权推进进度的 Tracker + append-only Store
   dlq/                 死信队列目录准备、append + fsync、v1 JSONL
   durable/             目录 fsync 等持久化小工具
-  pipeline/            编排：read → frame → deliver（重试/隔离/DLQ）→ ack
+  pipeline/            编排：记录批次 → deliver（重试/隔离/DLQ）→ ack
   version/             版本常量
 docs/                  需求文档 + 架构文档
 tools/chaos/           混沌测试工装（Python）
 ```
 
 依赖方向是单向的，`record` / `frame` / `config` 是叶子，
-`sink` / `source` / `state` 互不依赖，只有 `pipeline` 认识三者。
+`sink` / `source` / `state` 互不依赖，只有 `pipeline` 认识三者；`source/multiline` 只认识
+`source` 和 `record`，不认识 sink、重试或 DLQ。
 加一个新 source 或新 sink 不需要改内核。
 
 ---

@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"sync"
 	"syscall"
 	"time"
@@ -27,6 +28,7 @@ import (
 	"logagent/internal/sink/stdout"
 	"logagent/internal/source"
 	"logagent/internal/source/logfile"
+	"logagent/internal/source/multiline"
 	"logagent/internal/state"
 	"logagent/internal/version"
 )
@@ -144,6 +146,14 @@ func run() error {
 		return err
 	}
 
+	// 只有配置了 multiline 才准备/校验边界目录：单行模式不创建、不校验、
+	// 不读取旧的边界文件。--check 已在上方返回，不会走到这里。
+	if cfg.Sources[0].Multiline != nil {
+		if _, err := multiline.Prepare(cfg.StateDir); err != nil {
+			return err
+		}
+	}
+
 	sk, err := buildSink(cfg)
 	if err != nil {
 		return err
@@ -169,20 +179,45 @@ func run() error {
 		_ = sk.Close(context.Background())
 		return err
 	}
-	defer func() { _ = src.Close() }()
+
+	wrapperOpts := []multiline.Option{
+		multiline.WithMaxLineBytes(cfg.MaxLineBytes),
+		multiline.WithStateDir(cfg.StateDir),
+	}
+	mc := cfg.Sources[0].Multiline
+	if mc != nil {
+		pattern, perr := regexp.Compile(mc.StartPattern)
+		if perr != nil {
+			_ = src.Close()
+			_ = sk.Close(context.Background())
+			return fmt.Errorf("main: compile multiline.start_pattern: %w", perr)
+		}
+		wrapperOpts = append(wrapperOpts,
+			multiline.WithPattern(pattern),
+			multiline.WithTimeout(time.Duration(mc.EffectiveTimeoutMS())*time.Millisecond),
+		)
+	}
+	wrapped, err := multiline.New(src, wrapperOpts...)
+	if err != nil {
+		_ = src.Close()
+		_ = sk.Close(context.Background())
+		return err
+	}
+	defer func() { _ = wrapped.Close() }()
 
 	logger.Info("starting",
 		"version", version.Version,
 		"instance", cfg.InstanceID,
 		"sink", sk.Name(),
 		"sink_idempotency", sk.Idempotency().String(),
-		"source", string(src.ID()),
+		"source", string(wrapped.ID()),
 		"state_dir", cfg.StateDir,
 		"dlq_dir", dlqDir,
+		"multiline", mc != nil,
 	)
 
-	p := pipeline.New(src, sk, tracker, logger)
-	dlqWriter := dlq.NewWriter(dlqDir, src.ID())
+	p := pipeline.New(wrapped, sk, tracker, logger)
+	dlqWriter := dlq.NewWriter(dlqDir, wrapped.ID())
 	p.SetDLQWriter(dlqWriter)
 
 	// DLQ Writer 的关闭纳入同一个 5 秒退出预算（看门狗独立兜底）。

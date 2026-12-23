@@ -11,6 +11,7 @@ package source
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"logagent/internal/record"
 )
@@ -20,6 +21,37 @@ import (
 // 用 string 而不是 []byte 的原因：可比较（能直接当 map key）、
 // 能直接序列化进 JSON（状态文件）。
 type Cursor string
+
+// PositionKey 是行/记录结束位置的稳定边界键。
+//
+// 它和 Cursor 的区别是：Cursor 用于 Resume 和 state.log，包含可能随文件
+// 增长而变化的诊断信息（例如 logfile 的前缀指纹）；PositionKey 只用于
+// 判断“重放时是不是同一个行尾”，因此不能包含随文件增长变化的字段。
+// 对日志文件源，稳定键是 (dev, ino, 行结束 offset)。
+//
+// 空字符串表示源无法提供稳定身份；多行模式必须失败关闭，不能拿不稳定的
+// 值去匹配边界。
+type PositionKey string
+
+// LineTooLongError 是行级源报告超长物理行时的结构化错误。
+//
+// Offset 是该物理行的起始数值 offset；Limit 是配置上限。包装器据此补上
+// stream 与记录起始 offset，不解析 cursor 字符串。
+type LineTooLongError struct {
+	Offset uint64
+	Limit  int
+	Window int
+}
+
+func (e *LineTooLongError) Error() string {
+	return fmt.Sprintf(
+		"%s: no newline within %d bytes at offset %d "+
+			"(raise max_line_bytes, or the file is not a text log)",
+		ErrLineTooLong, e.Window, e.Offset)
+}
+
+// Unwrap 让 errors.Is(err, ErrLineTooLong) 成立。
+func (e *LineTooLongError) Unwrap() error { return ErrLineTooLong }
 
 var (
 	// ErrSourceGone 表示“启动时源就不存在”。
@@ -66,7 +98,57 @@ type EpochStarter interface {
 	StartEpoch(ctx context.Context) (Cursor, error)
 }
 
-// Source 是可重放的日志来源。
+// Line 是一条完整的物理行（包含行尾），以及它结束后的位置。
+//
+// Data 归调用方所有；End 是“读取该行之后的位置”，不是下一条记录的
+// 位置。Offset 是该行起始位置的数值偏移，仅用于错误信息与记账，Pipeline
+// 不解析它。EndKey 是稳定的边界键，用于超时边界的重放匹配。
+type Line struct {
+	Data   []byte
+	Width  int
+	Offset uint64
+	End    Cursor
+	EndKey PositionKey
+}
+
+// LineSource 是原始行级接口：一次返回一批完整物理行，不认识多行规则、
+// 超时、sink 或 DLQ。没有换行符的半行永远不返回。
+//
+// NextLines 必须以不推进位置的方式读取，在成功返回前检查 ctx；ctx 已
+// 取消/超时时不得返回任何行或推进位置。它不得返回空成功批次，也不得在
+// 同一次返回里给出旧行和 ErrReset/ErrTruncated（先返回可交付的旧行，
+// 下一次调用再返回错误）。
+type LineSource interface {
+	ID() record.StreamID
+	Resume(cursor Cursor) error
+	NextLines(ctx context.Context) ([]Line, error)
+	Close() error
+}
+
+// RecordEntry 是包装器交给 Pipeline 的一条完整记录。
+//
+// 包装器只负责记录边界、Data/Width 和结束位置；Stream/Epoch/Offset/
+// Length/ReadAt 由 Pipeline 根据自己的持久 offset 和当前 epoch 填充。
+// End 指向该完整记录之后；Data 中的换行不代表记录边界。
+type RecordEntry struct {
+	Data   []byte
+	Width  int
+	End    Cursor
+	EndKey PositionKey
+}
+
+// RecordSource 是记录批次接口：一次返回一批完整记录，每批非空。
+// 最后的 End 是该批可确认的位置；未闭合记录不得出现在批次中。
+type RecordSource interface {
+	ID() record.StreamID
+	Resume(cursor Cursor) error
+	NextRecords(ctx context.Context) ([]RecordEntry, error)
+	Close() error
+}
+
+// Source 是 v0.2.1 及以前的原始源接口，保留给既有源端测试、库调用方和
+// logfile 的兼容适配。v0.2.2 的 Pipeline 消费 RecordSource；行级源使用
+// LineSource，多行包装器输出记录批次。
 //
 // 一条硬性要求：同一个 Cursor 重放，必须得到同样的字节序列。
 //

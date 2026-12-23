@@ -25,10 +25,11 @@
 // 重启后从半条记录中间开始读，那半条的前半段就永久丢失。
 // 所以超出最后一个换行符的字节不会被消费，下次再从同一位置读。
 //
-// 当前仍未覆盖的能力：
+// 行源本身不负责的能力：
 //
 //   - statx 的 btime：与 (dev, ino) + 头部指纹一起判定"这是不是同一个文件"。
-//   - 多行记录：需要跨行的续行规则 + 静默超时，边界不再等于换行符。
+//   - 多行记录：跨行起始规则、静默超时和超时边界由 internal/source/multiline
+//     包装器负责；本包只返回完整物理行。
 //
 // inotify 在本包中只负责提前唤醒；正确性仍由轮询、身份比较与交接日志承担，
 // 溢出触发全量重扫，初始化或读取失败退回纯轮询。
@@ -161,9 +162,9 @@ func WithDrainWindow(window time.Duration) Option {
 
 // Source 跟踪一个日志文件。
 //
-// 并发边界：所有文件/游标状态都由 mu 保护；Next / Resume / Close 互斥。
-// LagBytes 与 Counters 只读原子快照，因此 Pipeline.Snapshot 可以在任意
-// goroutine 调用，不会碰到正在被 open/read/close 的 fd。
+// 并发边界：所有文件/游标状态都由 mu 保护；Next / NextLines / Resume / Close
+// 互斥。LagBytes 与 Counters 只读原子快照，因此 Pipeline.Snapshot 可以在
+// 任意 goroutine 调用，不会碰到正在被 open/read/close 的 fd。
 type Source struct {
 	id           record.StreamID
 	path         string
@@ -181,8 +182,9 @@ type Source struct {
 	// maxChunk 是单次读取的初始窗口。
 	maxChunk int
 
-	// maxLineBytes 是单条记录的上限。超过它会在 Next 里返回
-	// ErrLineTooLong，而不是无限扩大内存。
+	// maxLineBytes 是单条物理行的上限。NextLines 在读取窗口达到该上限
+	// 仍找不到换行时返回 ErrLineTooLong，而不是无限扩大内存；整条多行
+	// 记录的上限由 multiline 包装器使用同一个配置继续检查。
 	maxLineBytes int
 
 	// drainPolls 是切换文件前要求“连续多少次轮询没有新字节”，主要用于
@@ -312,8 +314,9 @@ func (s *Source) ID() record.StreamID { return s.id }
 
 // LagBytes 返回当前“源端已生成、但尚未被本 Source 读出”的字节数快照。
 //
-// Source 侧不包含“Pipeline 已读出但尚未 ack”的在途批次，那一部分由
-// Pipeline 在 Snapshot 中加回来（二者之和才是真正未确认的 lag）。
+// 这里只返回本源尚未读出的字节。多行模式下，包装器已从本源读出但尚未交给
+// Pipeline 的字节由 multiline.Wrapper.LagBytes 加上；已交给 Pipeline 但尚未
+// ack 的在途字节由 Pipeline.Snapshot 加上。三者之和才是未确认的 lag。
 // 这里刻意不碰活动 fd：快照由 checkLocked 等路径在持有锁时更新：
 //
 //   - 当前 fd 的剩余字节（size - off）；
@@ -394,75 +397,123 @@ func validateCursor(pos cursorState) error {
 	return nil
 }
 
-// Next 实现 source.Source。
+// Next 实现 source.Source，作为 NextLines 的兼容适配。
 //
-// 返回的 data 一定以换行符结尾（因此一定落在记录边界上），
-// 对应的游标也一定指向该换行符之后。
+// v0.2.2 起 Pipeline 直接消费 RecordSource 的记录批次；这个适配保留给
+// 既有源端测试和库调用方，返回语义与 v0.2.1 相同：data 以换行结尾，
+// cursor 指向最后一行之后。
 func (s *Source) Next(ctx context.Context) ([]byte, source.Cursor, error) {
+	lines, err := s.NextLines(ctx)
+	if err != nil {
+		return nil, "", err
+	}
+	if len(lines) == 0 {
+		// NextLines 不应返回空成功批次；这里只做防御。
+		return nil, "", errors.New("logfile: NextLines returned an empty batch")
+	}
+	total := 0
+	for _, line := range lines {
+		total += line.Width
+	}
+	data := make([]byte, 0, total)
+	for _, line := range lines {
+		data = append(data, line.Data...)
+	}
+	return data, lines[len(lines)-1].End, nil
+}
+
+// NextLines 实现 source.LineSource。
+//
+// 一次返回当前读取窗口内所有完整物理行，每行带原始字节、宽度、起始
+// 数值 offset、结束 cursor 和稳定边界键。读取本身不推进位置；只有
+// context 未取消、读后身份校验通过后才一次性提交 offset。
+func (s *Source) NextLines(ctx context.Context) ([]source.Line, error) {
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
 		s.mu.Lock()
 		if s.watcher != nil && s.watcher.TakeOverflow() {
 			s.handleOverflowLocked()
 		}
 		if s.f == nil {
 			s.mu.Unlock()
-			return nil, "", source.ErrSourceGone
+			return nil, source.ErrSourceGone
 		}
 
 		// 身份检查必须在读取之前：截断后立即涨回时，旧 offset 处
-		// 可能已经有完整的新内容，先 Read 就会把错误位置的数据交出去，
-		// 根本走不到后面的检查。
+		// 可能已经有完整的新内容，先 Read 就会把错误位置的数据交出去。
 		if err := s.checkLocked(); err != nil {
 			s.mu.Unlock()
-			return nil, "", err
+			return nil, err
 		}
 		if s.rewritten {
-			// 同一个 inode 被截断/改写。旧 offset 已经失去意义，
-			// 在读出任何字节之前就报错，避免把新内容当成旧数据。
 			s.needsReopen = true
 			s.mu.Unlock()
-			return nil, "", fmt.Errorf(
+			return nil, fmt.Errorf(
 				"%w: file was truncated or rewritten in place", source.ErrReset)
 		}
 
-		data, err := s.readLocked()
+		start := s.off
+		data, err := s.readCompleteLocked()
 		if err != nil {
 			s.mu.Unlock()
-			return nil, "", err
+			return nil, err
 		}
 		if len(data) > 0 {
-			// 读到了新字节：drain 窗口重新计时。漏掉这一行会让“以前
-			// 积攒的空轮询”在之后任意一次短暂 EOF 时立即触发切换，
-			// 把连续写入的旧 fd 提前关掉（混沌测试真实踩到过）。
-			s.idlePolls = 0
+			// 行源成功返回前必须检查 context：计时器打断等待时不能
+			// 返回行，也不能推进位置。
+			if err := ctx.Err(); err != nil {
+				s.mu.Unlock()
+				return nil, err
+			}
 			if s.testAfterRead != nil {
 				s.testAfterRead()
 			}
-			// 读后确认：确认 open fd 的 size 没有变小、前缀没有改变；
-			// 如果 path 已经换 inode，只标记 rotated，不丢弃旧 fd 已读数据。
-			if err := s.checkLocked(); err != nil {
+			// 读后确认时用“即将提交的 offset”判断 size 是否变小，
+			// 否则延迟提交会让截断检测漏掉本批次末尾被截掉的情况。
+			newOff := start + int64(len(data))
+			if err := s.checkLockedAt(newOff); err != nil {
 				s.mu.Unlock()
-				return nil, "", err
+				return nil, err
 			}
 			if s.rewritten {
-				// 坏批次在 ack 之前丢弃：上层收到 ErrReset 会 epoch++，
-				// 从新文件 0 处重读。
+				// 坏批次在 ack 之前丢弃：本批次可能已经混入新内容。
 				s.needsReopen = true
 				s.mu.Unlock()
-				return nil, "", fmt.Errorf(
+				return nil, fmt.Errorf(
 					"%w: file changed while reading; batch discarded before ack",
 					source.ErrReset)
 			}
-			next, cerr := s.cursorLocked()
-			if cerr != nil {
-				if errors.Is(cerr, source.ErrReset) {
+
+			// 为每行准备 cursor/稳定键前刷新一次前缀指纹；只增不减。
+			if err := s.refreshHeadLocked(true); err != nil {
+				if errors.Is(err, source.ErrReset) {
 					s.needsReopen = true
 				}
 				s.mu.Unlock()
-				return nil, "", cerr
+				return nil, err
 			}
+			lines, err := s.buildLinesLocked(data, start)
+			if err != nil {
+				if errors.Is(err, source.ErrReset) {
+					s.needsReopen = true
+				}
+				s.mu.Unlock()
+				return nil, err
+			}
+
+			// 提交前最后一次检查 context；取消则不消费任何行。
+			if err := ctx.Err(); err != nil {
+				s.mu.Unlock()
+				return nil, err
+			}
+			s.off = newOff
+			s.idlePolls = 0
+			s.refreshLagLocked()
 			s.mu.Unlock()
-			return data, next, nil
+			return lines, nil
 		}
 
 		switch {
@@ -478,16 +529,15 @@ func (s *Source) Next(ctx context.Context) ([]byte, source.Cursor, error) {
 				idle := s.idlePolls
 				if err := s.switchToPendingLocked(idle); err != nil {
 					s.mu.Unlock()
-					return nil, "", err
+					return nil, err
 				}
 				s.mu.Unlock()
-				return nil, "", fmt.Errorf(
+				return nil, fmt.Errorf(
 					"%w: old fd drained for %d idle polls (~%s); switching to pinned file",
 					source.ErrReset, idle, s.drainWindow)
 			}
 		case s.gone:
-			// 路径消失且没有待读的轮转文件：继续等。不返回错误，
-			// 更不退出进程。旧 fd 仍然保留，写入方继续写时还能读到。
+			// 路径消失且没有待读的轮转文件：继续等。旧 fd 仍然保留。
 		default:
 			s.idlePolls = 0
 		}
@@ -499,12 +549,54 @@ func (s *Source) Next(ctx context.Context) ([]byte, source.Cursor, error) {
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return nil, "", ctx.Err()
+			return nil, ctx.Err()
 		case <-wakeCh:
 			timer.Stop()
 		case <-timer.C:
 		}
 	}
+}
+
+// buildLinesLocked 把以换行结尾的原始字节拆成物理行并生成结束位置。
+// 调用方已确认 data 以 '\n' 结尾，且已刷新前缀指纹。
+func (s *Source) buildLinesLocked(data []byte, start int64) ([]source.Line, error) {
+	lines := make([]source.Line, 0, bytes.Count(data, []byte{'\n'}))
+	off := start
+	for len(data) > 0 {
+		i := bytes.IndexByte(data, '\n')
+		if i < 0 {
+			return nil, errors.New("logfile: internal error: incomplete line batch")
+		}
+		width := i + 1
+		end := off + int64(width)
+		cur, err := s.cursorAtLocked(end)
+		if err != nil {
+			return nil, err
+		}
+		buf := make([]byte, width)
+		copy(buf, data[:width])
+		lines = append(lines, source.Line{
+			Data:   buf,
+			Width:  width,
+			Offset: uint64(off),
+			End:    cur,
+			EndKey: s.positionKeyLocked(end),
+		})
+		off = end
+		data = data[width:]
+	}
+	return lines, nil
+}
+
+// positionKeyLocked 返回行结束位置的稳定边界键。
+//
+// 只使用不会随文件增长变化的 (dev, ino, offset)；没有身份时返回空串，
+// 由多行包装器失败关闭。
+func (s *Source) positionKeyLocked(off int64) source.PositionKey {
+	if !s.idOK {
+		return ""
+	}
+	return source.PositionKey(fmt.Sprintf("%d:%d:%d", s.dev, s.ino, off))
 }
 
 // Close 实现 source.Source。
@@ -519,12 +611,12 @@ func (s *Source) Close() error {
 	return err
 }
 
-// readLocked 读到最后一个换行符为止。
+// readCompleteLocked 从当前 offset 读到最后一个换行符为止，但【不推进】
+// s.off。返回值要么为空（当前没有完整行），要么以 '\n' 结尾。
 //
-// 返回值要么为空（当前没有完整记录），要么以 '\n' 结尾。用 ReadAt 而不是
-// Read/Seek：文件偏移不再被共享，读半条记录时也不需要“退回文件”，
-// 只消费到换行符即可。
-func (s *Source) readLocked() ([]byte, error) {
+// 不在这里推进是关键：NextLines 需要先检查 context 和读后身份，确认
+// 可以交付后才一次性提交 offset；计时器打断等待时不能消费任何行。
+func (s *Source) readCompleteLocked() ([]byte, error) {
 	window := s.maxChunk
 
 	for {
@@ -543,7 +635,6 @@ func (s *Source) readLocked() ([]byte, error) {
 			// （否则跨 goroutine 传递时会读到被复用的内存）。
 			out := make([]byte, consumed)
 			copy(out, buf[:consumed])
-			s.off += int64(consumed)
 			return out, nil
 		}
 
@@ -555,10 +646,11 @@ func (s *Source) readLocked() ([]byte, error) {
 
 		// 读满了窗口仍然没有换行 → 疑似超长行，扩大窗口。
 		if window >= s.maxLineBytes {
-			return nil, fmt.Errorf(
-				"%w: no newline within %d bytes at offset %d "+
-					"(raise max_line_bytes, or the file is not a text log)",
-				source.ErrLineTooLong, window, s.off)
+			return nil, &source.LineTooLongError{
+				Offset: uint64(s.off),
+				Limit:  s.maxLineBytes,
+				Window: window,
+			}
 		}
 		window *= 2
 		if window > s.maxLineBytes {
@@ -573,6 +665,13 @@ func (s *Source) readLocked() ([]byte, error) {
 // 追加的数据，必须先让旧 fd 静默达到 drainWindow（按真实经过时间判断），
 // 才允许上层 Reset 并切到 pinned 文件。
 func (s *Source) checkLocked() error {
+	return s.checkLockedAt(s.off)
+}
+
+// checkLockedAt 与 checkLocked 相同，但用调用方给出的 offset 判断文件
+// 是否变短。NextLines 读后确认时传入“即将提交的 offset”，避免延迟提交
+// 让截断检测漏掉本批次末尾被截掉的情况。
+func (s *Source) checkLockedAt(off int64) error {
 	snap, err := openSnapshot(s.path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -626,7 +725,7 @@ func (s *Source) checkLocked() error {
 		return nil
 	}
 
-	if err := s.checkSameLocked(snap); err != nil {
+	if err := s.checkSameLocked(snap, off); err != nil {
 		s.setLagLocked(0, false)
 		_ = snap.f.Close()
 		return err
@@ -639,8 +738,8 @@ func (s *Source) checkLocked() error {
 }
 
 // checkSameLocked 处理“path 与当前 fd 是同一个 inode”的情况。
-func (s *Source) checkSameLocked(snap *pathSnapshot) error {
-	if snap.size < s.off {
+func (s *Source) checkSameLocked(snap *pathSnapshot, off int64) error {
+	if snap.size < off {
 		s.rewritten = true
 		return nil
 	}
@@ -751,13 +850,21 @@ func (s *Source) cursorLocked() (source.Cursor, error) {
 	if err := s.refreshHeadLocked(true); err != nil {
 		return "", err
 	}
+	return s.cursorAtLocked(s.off)
+}
+
+// cursorAtLocked 用当前身份与 head 生成指定 offset 的 cursor。
+func (s *Source) cursorAtLocked(off int64) (source.Cursor, error) {
+	if off < 0 {
+		return "", fmt.Errorf("%w: negative offset %d", source.ErrReset, off)
+	}
 	if s.headLen < 0 || s.headLen > maxHeadLen {
 		return "", fmt.Errorf("%w: invalid head length %d", source.ErrReset, s.headLen)
 	}
-	if s.off > 0 && s.headLen == 0 {
+	if off > 0 && s.headLen == 0 {
 		return "", fmt.Errorf(
 			"%w: refusing to persist offset %d without head fingerprint",
-			source.ErrReset, s.off)
+			source.ErrReset, off)
 	}
 	if s.headLen > 0 && s.head == "" {
 		return "", fmt.Errorf("%w: head length %d but empty head", source.ErrReset, s.headLen)
@@ -766,7 +873,7 @@ func (s *Source) cursorLocked() (source.Cursor, error) {
 	b, err := json.Marshal(cursorState{
 		Dev:     s.dev,
 		Ino:     s.ino,
-		Offset:  s.off,
+		Offset:  off,
 		Head:    s.head,
 		HeadLen: s.headLen,
 	})

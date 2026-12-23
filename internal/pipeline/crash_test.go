@@ -16,6 +16,7 @@ import (
 	"logagent/internal/record"
 	"logagent/internal/source"
 	"logagent/internal/source/logfile"
+	"logagent/internal/source/multiline"
 	"logagent/internal/state"
 )
 
@@ -66,7 +67,12 @@ func TestPipelineCrashHelper(t *testing.T) {
 		fmt.Fprintln(os.Stderr, "state.New:", err)
 		os.Exit(1)
 	}
-	p := New(src, newFakeSink(), tr, testLogger())
+	wrapped, werr := multiline.New(src)
+	if werr != nil {
+		fmt.Fprintln(os.Stderr, "multiline.New:", werr)
+		os.Exit(1)
+	}
+	p := New(wrapped, newFakeSink(), tr, testLogger())
 	block := func() { pipelineCrashMarker(marker) }
 	var count atomic.Int32
 	switch hook {
@@ -94,6 +100,16 @@ func TestPipelineCrashHelper(t *testing.T) {
 		fmt.Fprintln(os.Stderr, "Run:", err)
 		os.Exit(1)
 	}
+}
+
+// wrapForPipeline 让文件源经单行包装器进入 Pipeline，和生产装配一致。
+func wrapForPipeline(t *testing.T, src *logfile.Source) *multiline.Wrapper {
+	t.Helper()
+	w, err := multiline.New(src)
+	if err != nil {
+		t.Fatalf("multiline.New: %v", err)
+	}
+	return w
 }
 
 func setupPipelineCrash(t *testing.T) (stateDir, path, stream string, cA source.Cursor) {
@@ -289,7 +305,7 @@ func TestCrashAfterStartEpochBeforeResetToRecoversB(t *testing.T) {
 			defer tr.Close()
 
 			snk := newFakeSink()
-			p := New(src, snk, tr, testLogger())
+			p := New(wrapForPipeline(t, src), snk, tr, testLogger())
 			p.resumeRetryInterval = time.Millisecond
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
@@ -349,7 +365,7 @@ func recoverPipeline(t *testing.T, stateDir, path, stream, want string, chunk in
 	defer tr.Close()
 
 	snk := newFakeSink()
-	p := New(src, snk, tr, testLogger())
+	p := New(wrapForPipeline(t, src), snk, tr, testLogger())
 	p.resumeRetryInterval = time.Millisecond
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
