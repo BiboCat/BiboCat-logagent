@@ -28,7 +28,7 @@ func (nopSink) Close(context.Context) error { return nil }
 
 // TestConcurrentSnapshotHeartbeatRotationNoRace 在真实 logfile.Source 上
 // 同时跑 Pipeline.Run、定时心跳、Snapshot/SIGUSR1 模拟、持续写入和 rename
-// 轮转。配合 go test -race 使用，锁定 plan 第 1–3 条的并发边界。
+// 轮转。配合 go test -race 使用，锁定并发边界。
 func TestConcurrentSnapshotHeartbeatRotationNoRace(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "app.log")

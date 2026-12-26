@@ -147,7 +147,7 @@ func (s *fileBoundaryStore) Load() ([]source.PositionKey, error) {
 		return nil, fmt.Errorf("multiline: %s is not a regular file", s.path)
 	}
 
-	f, err := os.OpenFile(s.path, os.O_RDONLY|openNoFollow, 0)
+	f, err := durable.OpenPrivate(s.path, os.O_RDONLY|openNoFollow, 0)
 	if err != nil {
 		return nil, fmt.Errorf("multiline: open %s: %w", s.path, err)
 	}
@@ -228,6 +228,9 @@ func (s *fileBoundaryStore) Save(keys []source.PositionKey) error {
 		return fmt.Errorf("multiline: encode boundary: %w", err)
 	}
 
+	if e := durable.Check(s.dir, true); e != nil {
+		return e
+	}
 	tmp, err := os.CreateTemp(s.dir, ".tmp-boundary-*")
 	if err != nil {
 		return fmt.Errorf("multiline: create temp boundary in %s: %w", s.dir, err)
@@ -246,6 +249,9 @@ func (s *fileBoundaryStore) Save(keys []source.PositionKey) error {
 	if err := tmp.Chmod(0o600); err != nil {
 		return fail(fmt.Errorf("multiline: chmod temp boundary: %w", err))
 	}
+	if e := durable.Verify(tmp); e != nil {
+		return fail(e)
+	}
 	if err := writeAll(tmp, b); err != nil {
 		return fail(fmt.Errorf("multiline: write temp boundary: %w", err))
 	}
@@ -258,6 +264,13 @@ func (s *fileBoundaryStore) Save(keys []source.PositionKey) error {
 		return fmt.Errorf("multiline: close temp boundary: %w", err)
 	}
 	closed = true
+	if e := durable.Check(s.path, false); e != nil {
+		os.Remove(tmpName)
+		return e
+	}
+	if e := durable.Check(tmpName, false); e != nil {
+		return e
+	}
 	if err := os.Rename(tmpName, s.path); err != nil {
 		_ = os.Remove(tmpName)
 		return fmt.Errorf("multiline: rename boundary %s: %w", s.path, err)
@@ -281,6 +294,9 @@ func (s *fileBoundaryStore) Clear() error {
 	}
 	if !fi.Mode().IsRegular() {
 		return fmt.Errorf("multiline: %s is not a regular file", s.path)
+	}
+	if e := durable.Check(s.path, false); e != nil {
+		return e
 	}
 	if err := os.Remove(s.path); err != nil {
 		if errors.Is(err, os.ErrNotExist) {

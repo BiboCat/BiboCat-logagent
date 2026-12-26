@@ -40,7 +40,7 @@ func TestExitCode(t *testing.T) {
 	}
 }
 
-// TestSignalLoopStopJoins 锁定 plan 第 2 条：main 的 SIGUSR1 循环必须
+// TestSignalLoopStopJoins 锁定：main 的 SIGUSR1 循环必须
 // 可取消、可 join，Stop 之后不会再有回调执行。
 func TestSignalLoopStopJoins(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())

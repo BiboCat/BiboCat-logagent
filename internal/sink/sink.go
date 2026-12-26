@@ -4,7 +4,7 @@
 //
 // 去重是 sink 的责任。核心只承诺两件事：
 //
-//	P1  至少一次投递：进度已推进的记录，必然至少一次到达。
+//	P1  至少一次投递：agent 读取过的记录最终至少在 sink 出现一份。
 //	P2  幂等键稳定：同一条记录的任何一次重发，record.Key.ID() 完全相同。
 //
 // 这样新增一个 sink 永远是纯增量：不需要改核心、不需要重测崩溃恢复路径。
@@ -234,3 +234,7 @@ type Sink interface {
 	// Close 刷出内部缓冲并释放资源。核心在退出前调用它。
 	Close(ctx context.Context) error
 }
+
+// ErrUnsafeOutput 表示下游目标本身已被替换或不再私有。
+// 这不是某条记录的问题，因此既不能重试也不能写入 DLQ。
+var ErrUnsafeOutput = errors.New("unsafe output")

@@ -1,13 +1,13 @@
 package state
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/crc32"
-	"io"
+	"maps"
+
 	"os"
 	"path/filepath"
 	"sync"
@@ -56,9 +56,11 @@ func (w wirePosition) computeCRC() (string, error) {
 // 为什么不是"原地改写一个文件"：原地改写被撕裂会一次性毁掉所有流的
 // 进度；append 最坏只毁最后一行。这个差别在断电时是致命的。
 type FileStore struct {
-	mu   sync.Mutex
-	path string
-	f    *os.File
+	mu        sync.Mutex
+	path      string
+	inspected map[record.StreamID]Position
+	tail      durable.Tail
+	f         *os.File
 }
 
 // OpenFileStore 打开（或创建）目录下的 state.log。
@@ -66,6 +68,9 @@ type FileStore struct {
 // 新建目录时逐级 fsync 目录链：目录项不落盘的话，掉电后 state.log
 // 可能整体消失，恢复时会从 0 重读（重复，但不丢）。
 func OpenFileStore(dir string) (*FileStore, error) {
+	if err := durable.Check(dir, true); err != nil {
+		return nil, err
+	}
 	if _, err := durable.EnsureDir(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("state: %w", err)
 	}
@@ -74,15 +79,43 @@ func OpenFileStore(dir string) (*FileStore, error) {
 
 // Load 读取全部进度。
 //
-// 恢复策略（不变量 I6）：遇到第一个不完整或校验失败的行就停下，
-// 丢弃该行及其之后的所有内容，并截断文件。用更早的进度重读，
-// 会产生重复，但重复会被 sink 的幂等键吃掉；而如果往前走，
-// 就是永久丢失。**宁可重，不可丢。**
+// 仅修复已确认 EOF 的未换行残尾。完整坏行和读取失败保留原件。
 func (s *FileStore) Load() (map[record.StreamID]Position, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.inspected == nil {
+		return s.scan(true)
+	}
+	out := s.inspected
+	s.inspected = nil
+	f, e := durable.OpenPrivate(s.path, os.O_RDWR, 0)
+	if e != nil {
+		return nil, e
+	}
+	defer f.Close()
+	if e = s.tail.Apply(f); e != nil {
+		return nil, fmt.Errorf("state %s: %w", s.path, e)
+	}
+	return out, nil
+}
+
+// Inspect 只校验完整记录，不修改文件。Load 在应用待执行的修复前
+// 必须重新核验快照。
+func (s *FileStore) Inspect() (map[record.StreamID]Position, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.inspected = nil
+	return s.scan(false)
+}
+func (s *FileStore) scan(repair bool) (map[record.StreamID]Position, error) {
 	out := make(map[record.StreamID]Position)
 
 	// 用 O_RDWR 打开：截断撕裂尾部之后还要 fsync 同一个句柄。
-	f, err := os.OpenFile(s.path, os.O_RDWR, 0)
+	flags := os.O_RDONLY
+	if repair {
+		flags = os.O_RDWR
+	}
+	f, err := durable.OpenPrivate(s.path, flags, 0)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return out, nil
@@ -91,44 +124,36 @@ func (s *FileStore) Load() (map[record.StreamID]Position, error) {
 	}
 	defer f.Close()
 
-	var goodLen int64
-	br := bufio.NewReader(f)
-	for {
-		line, readErr := br.ReadBytes('\n')
-
-		// 没有以换行结尾的行一定是撕裂的尾巴。即使 JSON 恰好能解析，
-		// 也不能信任——因为无法确认它是否被完整写出过。
-		if len(line) > 0 && line[len(line)-1] == '\n' {
-			if pos, ok := decodeLine(line); ok {
-				out[pos.Stream] = pos
-				goodLen += int64(len(line))
-			} else {
-				break
-			}
-		} else if len(line) > 0 {
-			break
+	err = s.tail.Inspect(f, func(line []byte) error {
+		var header struct {
+			V *int `json:"v"`
 		}
-
-		if readErr != nil {
-			if errors.Is(readErr, io.EOF) {
-				break
-			}
-			return nil, fmt.Errorf("state: read %s: %w", s.path, readErr)
+		if e := json.Unmarshal(line, &header); e != nil {
+			return e
 		}
-	}
-
-	// 截掉脏尾部，避免它每次启动都被重新扫描，也避免下次 append 接在垃圾后面。
-	// 截断后必须 fsync：否则掉电可能让脏尾部复活，下次启动又回退一次
-	//（最坏是重复，不会丢，但没有必要）。
-	if fi, statErr := f.Stat(); statErr == nil && fi.Size() > goodLen {
-		if err := f.Truncate(goodLen); err != nil {
-			return nil, fmt.Errorf("state: truncate torn tail: %w", err)
+		if header.V == nil {
+			return errors.New("missing schema version")
 		}
-		if err := f.Sync(); err != nil {
-			return nil, fmt.Errorf("state: fsync truncated state: %w", err)
+		if *header.V != version.SchemaVersion {
+			return fmt.Errorf("unsupported schema version %d", *header.V)
+		}
+		pos, ok := decodeLine(line)
+		if !ok {
+			return errors.New("invalid state or CRC")
+		}
+		out[pos.Stream] = pos
+		return nil
+	})
+	if err == nil {
+		if repair {
+			err = s.tail.Apply(f)
+		} else {
+			s.inspected = maps.Clone(out)
 		}
 	}
-
+	if err != nil {
+		return nil, fmt.Errorf("state %s: %w", s.path, err)
+	}
 	return out, nil
 }
 
@@ -144,8 +169,7 @@ func decodeLine(line []byte) (Position, bool) {
 		return Position{}, false
 	}
 	if w.V != version.SchemaVersion {
-		// 版本不匹配属于 R10 分支：当前直接判为不可信，让调用方按 I6
-		// 回退；将来新增 SchemaVersion 时在这里提供迁移路径。
+		// 版本错误已由 scan 单独报告。
 		return Position{}, false
 	}
 	want, err := w.computeCRC()
@@ -169,7 +193,7 @@ func decodeLine(line []byte) (Position, bool) {
 // 崩溃时那批记录会既不在源文件的重读区间里、也没进 sink —— 直接丢数据。
 //
 // 用 fsync 而不是 fdatasync 是保守选择：保证更强，代价是略微多刷元数据。
-// 组提交（每 50–200ms 批量刷）是后续优化方向，见 architecture.md §4.4。
+// 组提交（每 50–200ms 批量刷）是后续优化方向，见 architecture.md §6.4。
 func (s *FileStore) Append(p Position) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -181,7 +205,7 @@ func (s *FileStore) Append(p Position) error {
 		} else if err != nil {
 			return fmt.Errorf("state: stat %s: %w", s.path, err)
 		}
-		f, err := os.OpenFile(s.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		f, err := durable.OpenPrivate(s.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 		if err != nil {
 			return fmt.Errorf("state: open for append: %w", err)
 		}
@@ -215,6 +239,12 @@ func (s *FileStore) Append(p Position) error {
 	}
 	b = append(b, '\n')
 
+	if e := durable.Check(filepath.Dir(s.path), true); e != nil {
+		return e
+	}
+	if e := durable.Verify(s.f); e != nil {
+		return e
+	}
 	if _, err := s.f.Write(b); err != nil {
 		return fmt.Errorf("state: write: %w", err)
 	}

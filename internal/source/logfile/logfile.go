@@ -25,11 +25,9 @@
 // 重启后从半条记录中间开始读，那半条的前半段就永久丢失。
 // 所以超出最后一个换行符的字节不会被消费，下次再从同一位置读。
 //
-// 行源本身不负责的能力：
-//
-//   - statx 的 btime：与 (dev, ino) + 头部指纹一起判定"这是不是同一个文件"。
-//   - 多行记录：跨行起始规则、静默超时和超时边界由 internal/source/multiline
-//     包装器负责；本包只返回完整物理行。
+// 本包不负责多行记录：跨行起始规则、静默超时和超时边界由
+// internal/source/multiline 包装器负责；本包只返回完整物理行。本包也不使用
+// statx 的 btime，文件身份由 (dev, ino) 与前缀指纹确定。
 //
 // inotify 在本包中只负责提前唤醒；正确性仍由轮询、身份比较与交接日志承担，
 // 溢出触发全量重扫，初始化或读取失败退回纯轮询。
@@ -45,6 +43,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"logagent/internal/durable"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -152,7 +151,7 @@ func WithDrainWindow(window time.Duration) Option {
 		if s.pollInterval <= 0 {
 			return
 		}
-		polls := int((window + s.pollInterval - 1) / s.pollInterval)
+		polls := int(1 + (window-1)/s.pollInterval)
 		if polls < 1 {
 			polls = 1
 		}
@@ -166,6 +165,7 @@ func WithDrainWindow(window time.Duration) Option {
 // 互斥。LagBytes 与 Counters 只读原子快照，因此 Pipeline.Snapshot 可以在
 // 任意 goroutine 调用，不会碰到正在被 open/read/close 的 fd。
 type Source struct {
+	checkSource  func(string, os.FileInfo) error
 	id           record.StreamID
 	path         string
 	stateDir     string
@@ -224,6 +224,8 @@ type Source struct {
 	// idlePolls 是 rotated/gone 状态下“没有读到新字节”的连续检查次数；
 	// idleSince 记录这段静默开始的时间。inotify 会让检查频率远高于轮询
 	// 间隔，因此切换必须按真实静默时长判断，不能按检查次数判断。
+	replayEnd int64
+	idleSize  int64
 	idlePolls int
 	idleSince time.Time
 
@@ -336,6 +338,7 @@ func (s *Source) Resume(cursor source.Cursor) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	s.replayEnd = 0
 	if err := s.ensureJournalLoadedLocked(); err != nil {
 		return err
 	}
@@ -383,16 +386,16 @@ func (s *Source) Resume(cursor source.Cursor) error {
 // validateCursor 拒绝自相矛盾的游标，避免把“新 head + 旧 offset”持久化。
 func validateCursor(pos cursorState) error {
 	if pos.Offset < 0 {
-		return fmt.Errorf("%w: negative offset %d", source.ErrReset, pos.Offset)
+		return fmt.Errorf("negative offset %d", pos.Offset)
 	}
 	if pos.HeadLen < 0 || pos.HeadLen > maxHeadLen {
-		return fmt.Errorf("%w: invalid head length %d", source.ErrReset, pos.HeadLen)
+		return fmt.Errorf("invalid head length %d", pos.HeadLen)
 	}
 	if pos.HeadLen > 0 && pos.Head == "" {
-		return fmt.Errorf("%w: head length %d but empty head", source.ErrReset, pos.HeadLen)
+		return fmt.Errorf("head length %d but empty head", pos.HeadLen)
 	}
 	if pos.Offset > 0 && pos.HeadLen == 0 && pos.Head == "" {
-		return fmt.Errorf("%w: offset %d without head fingerprint", source.ErrReset, pos.Offset)
+		return fmt.Errorf("offset %d without head fingerprint", pos.Offset)
 	}
 	return nil
 }
@@ -455,6 +458,12 @@ func (s *Source) NextLines(ctx context.Context) ([]source.Line, error) {
 				"%w: file was truncated or rewritten in place", source.ErrReset)
 		}
 
+		if s.replayEnd > s.off {
+			if e := s.verifyReplayLocked(s.replayEnd); e != nil {
+				s.mu.Unlock()
+				return nil, e
+			}
+		}
 		start := s.off
 		data, err := s.readCompleteLocked()
 		if err != nil {
@@ -495,6 +504,22 @@ func (s *Source) NextLines(ctx context.Context) ([]source.Line, error) {
 				s.mu.Unlock()
 				return nil, err
 			}
+			if start < maxHeadLen {
+				// 同一份前缀同时验证已采用的指纹和本批覆盖的字节。
+				var prefix [maxHeadLen]byte
+				n, e := s.f.ReadAt(prefix[:], 0)
+				if e != nil && !errors.Is(e, io.EOF) {
+					s.mu.Unlock()
+					return nil, e
+				}
+				end := min(newOff, int64(maxHeadLen))
+				sum := sha256.Sum256(prefix[:s.headLen])
+				if int64(n) < end || int64(s.headLen) < end || n < s.headLen || hex.EncodeToString(sum[:8]) != s.head || !bytes.Equal(prefix[start:end], data[:end-start]) {
+					s.needsReopen = true
+					s.mu.Unlock()
+					return nil, fmt.Errorf("%w: inconsistent read prefix", source.ErrReset)
+				}
+			}
 			lines, err := s.buildLinesLocked(data, start)
 			if err != nil {
 				if errors.Is(err, source.ErrReset) {
@@ -522,10 +547,36 @@ func (s *Source) NextLines(ctx context.Context) ([]source.Line, error) {
 			// 旧 fd 先不关：写入方可能还持有它。真实静默时间达到
 			// drain 窗口才认为排空完成。
 			s.idlePolls++
-			if s.idlePolls == 1 {
+			fi, e := s.f.Stat()
+			if e != nil {
+				s.mu.Unlock()
+				return nil, e
+			}
+			if s.idlePolls == 1 || fi.Size() != s.idleSize {
+				s.idleSize = fi.Size()
 				s.idleSince = time.Now()
 			}
 			if time.Since(s.idleSince) >= s.drainWindow {
+				// 在交接前重新读取，补齐的行交给下一轮正常校验。
+				more, e := s.readCompleteLocked()
+				if e != nil {
+					s.mu.Unlock()
+					return nil, e
+				}
+				last, e := s.f.Stat()
+				if e != nil {
+					s.mu.Unlock()
+					return nil, e
+				}
+				if len(more) > 0 || last.Size() != s.idleSize {
+					s.idlePolls = 0
+					s.mu.Unlock()
+					continue
+				}
+				if e := ctx.Err(); e != nil {
+					s.mu.Unlock()
+					return nil, e
+				}
 				idle := s.idlePolls
 				if err := s.switchToPendingLocked(idle); err != nil {
 					s.mu.Unlock()
@@ -672,7 +723,7 @@ func (s *Source) checkLocked() error {
 // 是否变短。NextLines 读后确认时传入“即将提交的 offset”，避免延迟提交
 // 让截断检测漏掉本批次末尾被截掉的情况。
 func (s *Source) checkLockedAt(off int64) error {
-	snap, err := openSnapshot(s.path)
+	snap, err := s.openSnapshot(s.path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			s.noteGoneLocked()
@@ -1007,8 +1058,8 @@ func (s *Source) resetAllLocked() {
 }
 
 // openSnapshot 对路径做一次一致快照：open + fstat + 同一 fd 读前缀。
-func openSnapshot(path string) (*pathSnapshot, error) {
-	f, err := os.Open(path)
+func (s *Source) openSnapshot(path string) (*pathSnapshot, error) {
+	f, err := s.openRegular(path)
 	if err != nil {
 		return nil, err
 	}
@@ -1089,4 +1140,131 @@ func maxInt64(a, b int64) int64 {
 		return a
 	}
 	return b
+}
+
+func parseCursor(c source.Cursor) (cursorState, error) {
+	var p cursorState
+	var fields map[string]json.RawMessage
+	if e := json.Unmarshal([]byte(c), &fields); e != nil {
+		return p, fmt.Errorf("invalid cursor: %w", e)
+	}
+	for _, k := range []string{"dev", "ino", "off"} {
+		if len(fields[k]) == 0 || string(fields[k]) == "null" {
+			return p, fmt.Errorf("invalid cursor: missing %s", k)
+		}
+	}
+	if e := jsonUnmarshalCursor(c, &p); e != nil {
+		return p, fmt.Errorf("invalid cursor: %w", e)
+	}
+	for _, k := range []string{"head", "head_len"} {
+		if string(fields[k]) == "null" {
+			return p, fmt.Errorf("invalid cursor: null %s", k)
+		}
+	}
+	if p.HeadLen == 0 && p.Head != "" && fields["head_len"] != nil {
+		return p, errors.New("invalid cursor: fingerprint with zero length")
+	}
+	if e := validateCursor(p); e != nil {
+		return p, fmt.Errorf("invalid cursor: %w", e)
+	}
+	if p.Head != "" {
+		if b, e := hex.DecodeString(p.Head); e != nil || len(b) != 8 {
+			return p, errors.New("invalid cursor fingerprint")
+		}
+	}
+	return p, nil
+}
+
+// Inspect 在内存中的交接副本上演练恢复；它不得创建 watcher、
+// 持久化发现结果或修改正在使用的源。
+func (s *Source) Inspect(c source.Cursor, offset uint64, boundary source.PositionKey) error {
+	var pos cursorState
+	if c != "" {
+		var e error
+		pos, e = parseCursor(c)
+		if e != nil {
+			return e
+		}
+	}
+	if uint64(pos.Offset) != offset {
+		return fmt.Errorf("invalid cursor offset %d, state offset %d", pos.Offset, offset)
+	}
+	journal := newHandoffLog(s.id, s.stateDir)
+	if e := journal.load(); e != nil {
+		return e
+	}
+	journal.store = &memoryHandoffStore{entries: journal.entries}
+	probe := &Source{path: s.path, id: s.id, journal: journal, checkSource: s.checkSource}
+	probe.watcherOnce.Do(func() {})
+	defer probe.Close()
+	e := probe.Resume(c)
+	if errors.Is(e, source.ErrReset) || errors.Is(e, source.ErrTruncated) || errors.Is(e, source.ErrSourceGone) {
+		if boundary != "" && c != "" {
+			dev, ino, end, err := parseBoundary(boundary)
+			if err != nil {
+				return err
+			}
+			if dev == pos.Dev && ino == pos.Ino && end > pos.Offset {
+				return fmt.Errorf("unreachable multiline boundary %s: %v", boundary, e)
+			}
+		}
+		return nil
+	}
+	if e != nil {
+		return e
+	}
+	if boundary != "" {
+		_, e = probe.ReplayBoundary(boundary)
+	}
+	return e
+}
+func (s *Source) verifyReplayLocked(end int64) error {
+	var b [1]byte
+	if _, e := s.f.ReadAt(b[:], end-1); e != nil || b[0] != '\n' {
+		return fmt.Errorf("unreachable multiline boundary %d in %s: %v", end, s.path, e)
+	}
+	return nil
+}
+func (s *Source) ReplayBoundary(k source.PositionKey) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	dev, ino, end, err := parseBoundary(k)
+	if err != nil {
+		return false, err
+	}
+	if dev != s.dev || ino != s.ino || end <= s.off {
+		return false, nil
+	}
+	if e := s.verifyReplayLocked(end); e != nil {
+		return false, e
+	}
+	s.replayEnd = end
+	return true, nil
+}
+func parseBoundary(k source.PositionKey) (dev, ino uint64, end int64, err error) {
+	if _, e := fmt.Sscanf(string(k), "%d:%d:%d", &dev, &ino, &end); e != nil || end <= 0 || fmt.Sprintf("%d:%d:%d", dev, ino, end) != string(k) {
+		return 0, 0, 0, fmt.Errorf("invalid multiline boundary %q", k)
+	}
+	return dev, ino, end, nil
+}
+
+func WithSourceCheck(check func(string, os.FileInfo) error) Option {
+	return func(s *Source) { s.checkSource = check }
+}
+func (s *Source) openRegular(path string) (*os.File, error) {
+	f, e := durable.OpenRegular(path)
+	if e != nil {
+		return nil, e
+	}
+	if s.checkSource != nil {
+		fi, e := f.Stat()
+		if e == nil {
+			e = s.checkSource(path, fi)
+		}
+		if e != nil {
+			f.Close()
+			return nil, e
+		}
+	}
+	return f, nil
 }

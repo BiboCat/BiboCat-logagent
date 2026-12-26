@@ -220,7 +220,7 @@ func TestOversizedLineIsAnError(t *testing.T) {
 	}
 }
 
-// TestRestartAfterEmptyFileKeepsCursor 锁定计划外 P0：
+// TestRestartAfterEmptyFileKeepsCursor 锁定：
 //
 // agent 在空文件上启动时，不能把“空内容”当成文件指纹。否则文件写入后
 // 重启，head 比较必然失败，epoch++ 导致整文件重读（重复且键变了）。
@@ -300,7 +300,7 @@ func TestRestartAfterShortPrefixGrowth(t *testing.T) {
 	}
 }
 
-// TestRuntimeTruncateRegrowIsDetected 是计划第 5 条的验收用例：
+// TestRuntimeTruncateRegrowIsDetected 是验收用例：
 // 同 inode 截断后立即涨回，且涨回后长度超过旧 offset。
 func TestRuntimeTruncateRegrowIsDetected(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "app.log")
@@ -330,7 +330,7 @@ func TestRuntimeTruncateRegrowIsDetected(t *testing.T) {
 	}
 }
 
-// TestRuntimeTruncateRegrowShortFile 覆盖旧 plan 没写、但同样会漏的短文件场景。
+// TestRuntimeTruncateRegrowShortFile 覆盖短文件同样会漏的场景。
 func TestRuntimeTruncateRegrowShortFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "app.log")
 	writeFile(t, path, "aaa\nbbb\n")
@@ -577,7 +577,7 @@ func waitFor(t *testing.T, cond func() bool) {
 	t.Fatal("等待条件超时")
 }
 
-// TestMultiRotationPinsMiddleFile 是 plan 第 4 条的验收用例：
+// TestMultiRotationPinsMiddleFile 是验收用例：
 // 在 drain 窗口内连续 rename A→B→C，A/B/C 三个文件的完整记录都要送达，
 // 中间的 B 绝不能被跳过。
 func TestMultiRotationPinsMiddleFile(t *testing.T) {
@@ -661,7 +661,7 @@ func TestMultiRotationPinsMiddleFile(t *testing.T) {
 	}
 }
 
-// TestRenameDuringCheckStillDrainsOldFile 是 plan 第 5 条的验收用例：
+// TestRenameDuringCheckStillDrainsOldFile 是验收用例：
 // 检查打开 fd 之后、身份比较之前 path 被 rename，检查仍然基于同一个
 // fd，不会把 rename 误判成就地改写；旧文件未读数据不丢。
 func TestRenameDuringCheckStillDrainsOldFile(t *testing.T) {
@@ -719,7 +719,7 @@ func TestRenameDuringCheckStillDrainsOldFile(t *testing.T) {
 	}
 }
 
-// TestReadConsistencyDiscardsBatchOnTruncate 是 plan 第 6 条的验收用例：
+// TestReadConsistencyDiscardsBatchOnTruncate 是验收用例：
 // 读取结束、交给 sink 之前发生 copytruncate，坏批次必须在 ack 前丢弃，
 // 并且不能产出跨代或错误 offset 的记录。
 func TestReadConsistencyDiscardsBatchOnTruncate(t *testing.T) {
@@ -759,7 +759,7 @@ func TestReadConsistencyDiscardsBatchOnTruncate(t *testing.T) {
 	}
 }
 
-// TestRefreshHeadRefusesNewPrefixWithoutVerification 锁定 plan 第 7 条：
+// TestRefreshHeadRefusesNewPrefixWithoutVerification 锁定：
 // refreshHead 不能在没有验证旧前缀的情况下采纳新 head，否则会把
 // “新 head + 旧 offset”写进 cursor。
 func TestRefreshHeadRefusesNewPrefixWithoutVerification(t *testing.T) {
@@ -794,7 +794,7 @@ func TestRefreshHeadRefusesNewPrefixWithoutVerification(t *testing.T) {
 	}
 }
 
-// TestResumeRejectsInconsistentCursor 锁定 plan 第 10 条：损坏/自相矛盾的
+// TestResumeRejectsInconsistentCursor 锁定：损坏/自相矛盾的
 // cursor 必须 ErrReset，不能跳过身份校验。
 func TestResumeRejectsInconsistentCursor(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "app.log")
@@ -822,14 +822,14 @@ func TestResumeRejectsInconsistentCursor(t *testing.T) {
 				t.Fatalf("Marshal: %v", err)
 			}
 			err = s.Resume(source.Cursor(b))
-			if !errors.Is(err, source.ErrReset) {
-				t.Fatalf("期望 ErrReset，实际 %v", err)
+			if err == nil || errors.Is(err, source.ErrReset) {
+				t.Fatalf("非法游标必须终止恢复，实际 %v", err)
 			}
 		})
 	}
 }
 
-// TestLagBytesAndCountersFollowCurrentPath 锁定 plan 第 9 条：
+// TestLagBytesAndCountersFollowCurrentPath 锁定：
 // rename 后 lag 反映当前 path 的新文件，path gone 后不再拿旧 fd 的
 // size 冒充，并且有 source_rotations/source_gone 计数。
 func TestLagBytesAndCountersFollowCurrentPath(t *testing.T) {
@@ -905,8 +905,8 @@ func TestDrainWindowOption(t *testing.T) {
 	}
 }
 
-// TestWritesAfterDrainWindowAreOutsideGuarantee 记录 plan 第 8 条明确
-// 承认的已知边界：窗口到期切换并关闭旧 fd 之后，旧文件再被写入的数据
+// TestWritesAfterDrainWindowAreOutsideGuarantee 记录已知边界：
+// 窗口到期切换并关闭旧 fd 之后，旧文件再被写入的数据
 // 不会被本版本采集。窗口到期时 Source 会打 warning（不在本测试断言）。
 func TestWritesAfterDrainWindowAreOutsideGuarantee(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "app.log")
@@ -1019,7 +1019,7 @@ func TestDataReadResetsDrainIdlePolls(t *testing.T) {
 	}
 }
 
-// TestRefreshHeadDoesNotClearOnShrink 锁定 plan 第 10 条：
+// TestRefreshHeadDoesNotClearOnShrink 锁定：
 // refreshHead 在文件变短时也不能把已经建立的 head 清空。
 func TestRefreshHeadDoesNotClearOnShrink(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "app.log")
@@ -1052,7 +1052,7 @@ func TestRefreshHeadDoesNotClearOnShrink(t *testing.T) {
 	}
 }
 
-// TestCursorRefusesChangedHead 锁定 plan 第 7 条：cursor() 调 refreshHead
+// TestCursorRefusesChangedHead 锁定：cursor() 调 refreshHead
 // 时如果旧前缀不匹配，必须返回 ErrReset，禁止写入“新 head + 旧 offset”。
 func TestCursorRefusesChangedHead(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "app.log")
@@ -1256,7 +1256,7 @@ func TestLagIncludesCurrentAndAllPinnedFiles(t *testing.T) {
 	}
 }
 
-// TestSourceGoneNotDoubleCountedAcrossPinnedSwitch 锁定 plan 第 6 条：
+// TestSourceGoneNotDoubleCountedAcrossPinnedSwitch 锁定：
 // 路径消失后切换到 pinned 文件，路径仍然不存在时不能再次计入 source_gone。
 func TestSourceGoneNotDoubleCountedAcrossPinnedSwitch(t *testing.T) {
 	dir := t.TempDir()

@@ -188,7 +188,7 @@ type fileHandoffStore struct {
 }
 
 func (s *fileHandoffStore) Load() ([]handoffEntry, error) {
-	b, err := os.ReadFile(s.path)
+	b, err := durable.ReadPrivate(s.path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil
@@ -224,6 +224,9 @@ func (s *fileHandoffStore) Load() ([]handoffEntry, error) {
 
 func (s *fileHandoffStore) Save(entries []handoffEntry) error {
 	dir := filepath.Dir(s.path)
+	if e := durable.Check(dir, true); e != nil {
+		return e
+	}
 	if _, err := durable.EnsureDir(dir, 0o700); err != nil {
 		return fmt.Errorf("handoff: %w", err)
 	}
@@ -256,6 +259,9 @@ func (s *fileHandoffStore) Save(entries []handoffEntry) error {
 		}
 	}()
 
+	if e := durable.Verify(tmp); e != nil {
+		return e
+	}
 	if _, err := tmp.Write(b); err != nil {
 		return fmt.Errorf("handoff: write temp: %w", err)
 	}
@@ -264,6 +270,12 @@ func (s *fileHandoffStore) Save(entries []handoffEntry) error {
 	}
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("handoff: close temp: %w", err)
+	}
+	if e := durable.Check(s.path, false); e != nil {
+		return e
+	}
+	if e := durable.Check(tmpName, false); e != nil {
+		return e
 	}
 	if err := os.Rename(tmpName, s.path); err != nil {
 		return fmt.Errorf("handoff: rename %s: %w", s.path, err)

@@ -33,7 +33,7 @@ func TestRunConfigGateHelper(t *testing.T) {
 	os.Exit(0)
 }
 
-// TestMultiSourceCheckMatchesStartup 锁定 plan 第 1 条：
+// TestMultiSourceCheckMatchesStartup 锁定：
 // 多源配置下 --check 与正常启动必须给出相同的失败结果，不能出现
 // “检查通过、启动拒绝”。
 func TestMultiSourceCheckMatchesStartup(t *testing.T) {

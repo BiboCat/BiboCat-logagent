@@ -136,7 +136,7 @@ func TestHelperProcess(t *testing.T) {
 	os.Exit(0)
 }
 
-// TestShutdownBudgetSubprocess 锁定 plan 第 7–9 条：
+// TestShutdownBudgetSubprocess 锁定：
 // 阻塞的 Source / Sink.Write / Sink.Close 都不会让进程超过 5 秒预算，
 // 超时退出码非 0；正常路径仍在预算内以 0 退出。
 func TestShutdownBudgetSubprocess(t *testing.T) {

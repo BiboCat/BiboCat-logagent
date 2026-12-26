@@ -15,9 +15,13 @@
 package recorder
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
@@ -29,8 +33,10 @@ import (
 
 // Sink 把收到的所有记录追加写入一个文件。
 type Sink struct {
-	mu sync.Mutex
-	f  *os.File
+	mu    sync.Mutex
+	f     *os.File
+	ready bool
+	write func([]byte) (int, error)
 }
 
 // New 打开（或创建）记录文件。用 O_APPEND，因此重启后可以接着写。
@@ -38,14 +44,22 @@ type Sink struct {
 // 创建文件后 fsync 父目录：Write 里的 fsync 只保证文件数据落盘，
 // 不保证“这个文件出现在目录里”。缺少这一步时，掉电后可能出现
 // 记录已经 ack、recorder 文件却不存在的情况。
-func New(path string) (*Sink, error) {
+func New(path string) (*Sink, error) { return OpenInspected(path, nil) }
+func OpenInspected(path string, tail *durable.Tail) (*Sink, error) {
 	dir := filepath.Dir(path)
 	// 目录链上新建的每一级都要落盘：只 fsync 最终目录不保证中间目录
 	// 在掉电后仍然存在，文件也就跟着不可达。
+	if e := durable.NoLinks(dir); e != nil {
+		return nil, e
+	}
 	if _, err := durable.EnsureDir(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("recorder: %w", err)
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	flags := os.O_RDWR | os.O_APPEND
+	if tail == nil {
+		flags |= os.O_CREATE
+	}
+	f, err := durable.OpenPrivate(path, flags, 0600)
 	if err != nil {
 		return nil, fmt.Errorf("recorder: open %s: %w", path, err)
 	}
@@ -53,7 +67,18 @@ func New(path string) (*Sink, error) {
 		_ = f.Close()
 		return nil, err
 	}
-	return &Sink{f: f}, nil
+	s := &Sink{f: f}
+	if tail != nil {
+		if e := tail.Apply(f); e != nil {
+			f.Close()
+			return nil, fmt.Errorf("recorder %s: %w", path, e)
+		}
+		s.ready = true
+	} else if err := s.recover(); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return s, nil
 }
 
 // Name 实现 sink.Sink。
@@ -71,13 +96,33 @@ func (s *Sink) Write(ctx context.Context, batch []record.Record) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if s.f == nil {
+		return os.ErrClosed
+	}
+	if e := durable.Verify(s.f); e != nil {
+		return fmt.Errorf("%w: %w", sink.ErrUnsafeOutput, e)
+	}
+	if !s.ready {
+		if err := s.recover(); err != nil {
+			return &sink.SinkError{Op: "recorder repair", Failure: sink.Retryable, Err: err}
+		}
+	}
 	for _, r := range batch {
 		b, err := json.Marshal(sink.ToWire(r))
 		if err != nil {
 			return &sink.SinkError{Op: "recorder marshal", Failure: sink.Retryable, Err: err}
 		}
 		b = append(b, '\n')
-		if _, err := s.f.Write(b); err != nil {
+		write := s.write
+		if write == nil {
+			write = s.f.Write
+		}
+		n, err := write(b)
+		if n != len(b) && err == nil {
+			err = io.ErrShortWrite
+		}
+		if err != nil {
+			s.ready = false
 			return &sink.SinkError{Op: "recorder write", Failure: sink.Retryable, Err: err}
 		}
 	}
@@ -97,4 +142,53 @@ func (s *Sink) Close(ctx context.Context) error {
 	err := s.f.Close()
 	s.f = nil
 	return err
+}
+
+func checkLine(b []byte) error {
+	var r sink.WireRecord
+	if e := json.Unmarshal(b, &r); e != nil {
+		return e
+	}
+	var fields map[string]json.RawMessage
+	if e := json.Unmarshal(b, &fields); e != nil {
+		return e
+	}
+	for _, k := range []string{"stream", "epoch", "offset", "length", "width", "read_at", "data"} {
+		if len(fields[k]) == 0 || bytes.Equal(fields[k], []byte("null")) {
+			return fmt.Errorf("missing or null %s", k)
+		}
+	}
+	if bytes.Equal(fields["data_b64"], []byte("null")) {
+		return errors.New("null data_b64")
+	}
+	_, err := base64.StdEncoding.DecodeString(r.DataB64)
+	return err
+}
+func Inspect(path string) (*durable.Tail, error) {
+	f, e := durable.OpenPrivate(path, os.O_RDONLY, 0)
+	if errors.Is(e, os.ErrNotExist) {
+		return nil, nil
+	}
+	if e != nil {
+		return nil, e
+	}
+	defer f.Close()
+	var tail durable.Tail
+	if e = tail.Inspect(f, checkLine); e != nil {
+		return nil, fmt.Errorf("recorder %s: %w", path, e)
+	}
+	return &tail, nil
+}
+func (s *Sink) recover() error {
+	if _, e := s.f.Seek(0, io.SeekStart); e != nil {
+		return e
+	}
+	if e := durable.ScanLines(s.f, true, checkLine); e != nil {
+		return fmt.Errorf("recorder %s: %w", s.f.Name(), e)
+	}
+	if _, e := s.f.Seek(0, io.SeekEnd); e != nil {
+		return e
+	}
+	s.ready = true
+	return nil
 }

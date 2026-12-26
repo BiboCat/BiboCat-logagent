@@ -7,12 +7,16 @@ package config
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"regexp"
+	"strings"
+	"syscall"
 )
 
 // ErrInvalid 表示配置校验失败。调用方可用 errors.Is 判断。
@@ -29,7 +33,7 @@ type Config struct {
 	InstanceID string `json:"instance_id"`
 
 	// StateDir 存放 state.log、交接日志 handoff/ 与死信队列 dlq/。
-	// 目录权限建议 0700；state_dir 本身不校验权限，dlq/ 会单独校验 0700。
+	// 状态目录及私有子目录须归运行用户所有、权限为 0700；正式启动时校验。
 	StateDir string `json:"state_dir"`
 
 	// MaxLineBytes 是单条记录的上限。logfile 源在窗口翻倍到该上限
@@ -40,8 +44,8 @@ type Config struct {
 	//
 	// 窗口内继续写旧 fd 的数据不会丢；窗口到期后切换并关闭旧 fd，
 	// 之后的写入超出当前版本的保证范围（需要多 fd 常驻才能覆盖）。
-	// 静默时间按真实经过时间判断；内部仍按 poll_interval 换算轮询计数，
-	// 该计数只保留用于兼容与观测。0 表示使用默认值，负值非法。
+	// 静默时间按真实经过时间判断；轮询计数只保留用于兼容与观测，
+	// 不参与切换判断。0 表示使用默认值，负值非法。
 	DrainWindowMS int `json:"drain_window_ms"`
 
 	// Sources 是本机要采集的日志路径。
@@ -107,7 +111,7 @@ func Default() *Config {
 	return &Config{
 		StateDir:      "./state",
 		MaxLineBytes:  1 << 20, // 1 MiB
-		DrainWindowMS: 600,     // 与默认 poll interval 200ms × 3 次一致
+		DrainWindowMS: 600,     // 默认静默窗口 600ms
 	}
 }
 
@@ -131,6 +135,25 @@ func Load(path string) (*Config, error) {
 	// 在这里挡一下比让人去查十六进制便宜得多。
 	b = bytes.TrimPrefix(b, []byte{0xEF, 0xBB, 0xBF})
 
+	var raw struct {
+		Drain   json.RawMessage `json:"drain_window_ms"`
+		Sources []struct {
+			Multiline struct {
+				Timeout json.RawMessage `json:"timeout_ms"`
+			} `json:"multiline"`
+		} `json:"sources"`
+	}
+	if e := json.Unmarshal(b, &raw); e != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalid, e)
+	}
+	if string(raw.Drain) == "null" {
+		return nil, fmt.Errorf("%w: null drain_window_ms", ErrInvalid)
+	}
+	for _, s := range raw.Sources {
+		if string(s.Multiline.Timeout) == "null" {
+			return nil, fmt.Errorf("%w: null timeout_ms", ErrInvalid)
+		}
+	}
 	cfg := Default()
 	dec := json.NewDecoder(bytes.NewReader(b))
 	// 删除 batch.* / sources[].tags 之后，旧配置里的这些字段必须显式
@@ -190,8 +213,8 @@ func (c *Config) Validate() error {
 				return fmt.Errorf("%w: sources[%d].multiline.start_pattern is not a valid RE2 regex: %v",
 					ErrInvalid, i, err)
 			}
-			if s.Multiline.TimeoutMS != nil && *s.Multiline.TimeoutMS <= 0 {
-				return fmt.Errorf("%w: sources[%d].multiline.timeout_ms must be > 0",
+			if s.Multiline.TimeoutMS != nil && (*s.Multiline.TimeoutMS <= 0 || int64(*s.Multiline.TimeoutMS) > maxMillis) {
+				return fmt.Errorf("%w: sources[%d].multiline.timeout_ms must be > 0 and <= 9223372036854",
 					ErrInvalid, i)
 			}
 		}
@@ -213,9 +236,67 @@ func (c *Config) Validate() error {
 	if c.MaxLineBytes <= 0 {
 		return fmt.Errorf("%w: max_line_bytes must be > 0", ErrInvalid)
 	}
-	if c.DrainWindowMS < 0 {
-		return fmt.Errorf("%w: drain_window_ms must be >= 0", ErrInvalid)
+	if c.DrainWindowMS < 0 || int64(c.DrainWindowMS) > maxMillis {
+		return fmt.Errorf("%w: drain_window_ms must be >= 0 and <= 9223372036854", ErrInvalid)
 	}
 
+	return c.CheckSource(c.Sources[0].Path, nil)
+}
+
+const maxMillis = 9223372036854
+
+func (c *Config) Outputs() []string {
+	id := fmt.Sprintf("%x", sha256.Sum256([]byte("file://"+c.InstanceID+"@"+c.Sources[0].Path)))
+	paths := []string{filepath.Join(c.StateDir, "state.log"), filepath.Join(c.StateDir, "agent.lock"), filepath.Join(c.StateDir, "handoff", id+".json"), filepath.Join(c.StateDir, "multiline", id+".json"), filepath.Join(c.StateDir, "dlq", id+".jsonl")}
+	if c.Sink.Type == "recorder" {
+		paths = append(paths, filepath.Join(c.Sink.Dir, "sink.jsonl"))
+	}
+	return paths
+}
+
+var fileOutput = regexp.MustCompile(`^[a-f0-9]{64}\.json$`)
+
+func canonical(path string) string {
+	p, _ := filepath.Abs(path)
+	tail := ""
+	for {
+		if resolved, e := filepath.EvalSymlinks(p); e == nil {
+			return filepath.Join(resolved, tail)
+		}
+		if p == filepath.Dir(p) {
+			return filepath.Join(p, tail)
+		}
+		tail = filepath.Join(filepath.Base(p), tail)
+		p = filepath.Dir(p)
+	}
+}
+func (c *Config) CheckSource(path string, fi os.FileInfo) error {
+	if fi == nil {
+		var e error
+		fi, e = os.Stat(path)
+		if e != nil && !errors.Is(e, os.ErrNotExist) {
+			return e
+		}
+	}
+	if fi != nil && !fi.Mode().IsRegular() {
+		return fmt.Errorf("%w: %s not a regular file", ErrInvalid, path)
+	}
+	for _, out := range c.Outputs() {
+		other, e := os.Stat(out)
+		if e != nil && !errors.Is(e, os.ErrNotExist) && !errors.Is(e, syscall.ENOTDIR) {
+			return e
+		}
+		if fi != nil && other != nil && os.SameFile(fi, other) || fi == nil && canonical(path) == canonical(out) {
+			return fmt.Errorf("%w: source %s conflicts with output %s", ErrInvalid, path, out)
+		}
+	}
+	if c.Sink.Type == "file" {
+		p := canonical(path)
+		dir := filepath.Dir(p)
+		base := filepath.Base(p)
+		if filepath.Dir(dir) == canonical(c.Sink.Dir) && strings.HasPrefix(base, filepath.Base(dir)) && len(filepath.Base(dir)) == 2 && fileOutput.MatchString(base) {
+			return fmt.Errorf("%w: source %s conflicts with file sink", ErrInvalid, path)
+		}
+	}
 	return nil
 }

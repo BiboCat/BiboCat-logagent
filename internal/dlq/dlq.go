@@ -312,15 +312,15 @@ func (w *Writer) ensureOpenLocked() error {
 		if !fi.Mode().IsRegular() {
 			return fmt.Errorf("dlq: %s is not a regular file", w.path)
 		}
-		f, err = os.OpenFile(w.path, os.O_RDWR|os.O_APPEND|openNoFollow, 0)
+		f, err = durable.OpenPrivate(w.path, os.O_RDWR|os.O_APPEND|openNoFollow, 0)
 	case errors.Is(lerr, os.ErrNotExist):
-		f, err = os.OpenFile(w.path, os.O_RDWR|os.O_APPEND|os.O_CREATE|os.O_EXCL|openNoFollow, 0o600)
+		f, err = durable.OpenPrivate(w.path, os.O_RDWR|os.O_APPEND|os.O_CREATE|os.O_EXCL|openNoFollow, 0o600)
 		if err == nil {
 			created = true
 		} else if errors.Is(err, os.ErrExist) {
 			// 与外部并发创建竞争（多进程共用 state_dir 不在支持范围，但这里
 			// 仍按“已有文件”校验，不把它当成新建文件）。
-			f, err = os.OpenFile(w.path, os.O_RDWR|os.O_APPEND|openNoFollow, 0)
+			f, err = durable.OpenPrivate(w.path, os.O_RDWR|os.O_APPEND|openNoFollow, 0)
 		}
 	default:
 		return fmt.Errorf("dlq: stat %s: %w", w.path, lerr)
@@ -389,6 +389,9 @@ func (w *Writer) ensureOpenLocked() error {
 // 检查与 ack 之间仍存在外部并发删除/替换的残余竞态；运行中修改 DLQ 文件
 // 不属于支持范围，运维应在进程停止后清理。
 func checkPath(path string, identity os.FileInfo, expected int64) error {
+	if e := durable.Check(path, false); e != nil {
+		return e
+	}
 	fi, err := os.Lstat(path)
 	if err != nil {
 		return fmt.Errorf("dlq: stat %s: %w", path, err)

@@ -1,6 +1,6 @@
 // Package state 管理"读取进度"，是整个 agent 唯一有权推进进度的地方。
 //
-// 两个水位（详见 docs/architecture.md §3）：
+// 两个水位（详见 docs/architecture.md §4）：
 //
 //	源文件 ──read──▶ readCursor(内存) ──sink 确认──▶ DurableCursor(磁盘)
 //
@@ -152,7 +152,7 @@ func (t *Tracker) Acknowledge(ctx context.Context, b Batch) error {
 // Reset 在源的位置语义失效时调用（轮转 / 截断 / inode 复用）。
 //
 // 它自增 epoch 并把游标归零，让 (Stream, Epoch, Offset) 重新唯一。
-// 这是 docs/architecture.md §5 里 R4/R5/R6 分支的落地入口。
+// 这是 docs/architecture.md §8 里 R4/R5/R6 分支的落地入口。
 func (t *Tracker) Reset(ctx context.Context, stream record.StreamID, reason string) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()

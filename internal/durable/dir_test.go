@@ -22,7 +22,7 @@ func TestSyncDirAndParent(t *testing.T) {
 	}
 }
 
-// TestSyncDirDegradesOnEINVAL 锁定 plan 第 11 条：目录 fsync 返回 EINVAL
+// TestSyncDirDegradesOnEINVAL 锁定：目录 fsync 返回 EINVAL
 // 时必须降级为成功，而不是让“平台不支持”变成启动失败。
 func TestSyncDirDegradesOnEINVAL(t *testing.T) {
 	dir := t.TempDir()

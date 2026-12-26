@@ -84,7 +84,7 @@ def main() -> int:
     log_path = workdir / "app.log"
     state_dir = workdir / "state"
     sink_dir = workdir / "sink"
-    state_dir.mkdir()
+    state_dir.mkdir(mode=0o700)
     sink_dir.mkdir()
 
     cfg = write_config(workdir, log_path, state_dir, sink_dir)

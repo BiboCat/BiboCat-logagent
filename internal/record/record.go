@@ -33,7 +33,7 @@ type Record struct {
 	Stream StreamID `json:"stream"`
 
 	// Epoch 在源被轮转、截断、inode 复用等"位置语义失效"的事件上自增。
-	// 它让 (Stream, Epoch, Offset) 三元组在时间维度上是唯一的。
+	// 它让 (Stream, Epoch, Offset, Length) 四元组在时间维度上是唯一的。
 	Epoch uint64 `json:"epoch"`
 
 	// Offset 是这条记录在源中的起始字节偏移（相对于该 epoch 的起点）。

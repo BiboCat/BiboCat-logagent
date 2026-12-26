@@ -122,7 +122,7 @@ func (s *Source) appendEntryLocked(e handoffEntry) error {
 
 // locateEntryLocked 依次尝试路径提示和目录树身份扫描。
 func (s *Source) locateEntryLocked(e handoffEntry, hint string, allowScan bool) (*locatedFile, bool, error) {
-	var firstErr error
+
 	candidates := make([]string, 0, 2)
 	if hint != "" {
 		candidates = append(candidates, hint)
@@ -131,10 +131,10 @@ func (s *Source) locateEntryLocked(e handoffEntry, hint string, allowScan bool) 
 		candidates = append(candidates, e.Path)
 	}
 	for _, p := range candidates {
-		loc, err := tryOpenEntry(p, e)
+		loc, err := s.tryOpenEntry(p, e)
 		if err != nil {
-			if !errors.Is(err, os.ErrNotExist) && firstErr == nil {
-				firstErr = err
+			if !errors.Is(err, os.ErrNotExist) {
+				return nil, false, err
 			}
 			continue
 		}
@@ -152,6 +152,11 @@ func (s *Source) locateEntryLocked(e handoffEntry, hint string, allowScan bool) 
 			dev, ino, idOK := fileIdentity(fi)
 			if !identityCompatible(e, dev, ino, idOK, path) {
 				return false, nil
+			}
+			if s.checkSource != nil {
+				if err := s.checkSource(path, fi); err != nil {
+					return false, err
+				}
 			}
 			return verifyEntryPrefix(e, f)
 		}
@@ -177,25 +182,23 @@ func (s *Source) locateEntryLocked(e handoffEntry, hint string, allowScan bool) 
 			}, true, nil
 		}
 	}
-	if firstErr != nil {
-		return nil, false, firstErr
-	}
+
 	return nil, false, nil
 }
 
 // locateCursorLocked 按 cursor 定位当前文件。先试当前 path，再试日志里
 // 当前条目的上次路径，最后在源目录树中按身份扫描。
 func (s *Source) locateCursorLocked(pos cursorState, hint string) (*locatedFile, bool, error) {
-	var firstErr error
+
 	candidates := []string{s.path}
 	if hint != "" && hint != s.path {
 		candidates = append(candidates, hint)
 	}
 	for _, p := range candidates {
-		loc, err := tryOpenCursor(p, pos)
+		loc, err := s.tryOpenCursor(p, pos)
 		if err != nil {
-			if !errors.Is(err, os.ErrNotExist) && firstErr == nil {
-				firstErr = err
+			if !errors.Is(err, os.ErrNotExist) {
+				return nil, false, err
 			}
 			continue
 		}
@@ -211,7 +214,15 @@ func (s *Source) locateCursorLocked(pos cursorState, hint string) (*locatedFile,
 				return false, err
 			}
 			dev, ino, idOK := fileIdentity(fi)
-			return cursorIdentityMatches(pos, dev, ino, idOK), nil
+			if !cursorIdentityMatches(pos, dev, ino, idOK) {
+				return false, nil
+			}
+			if s.checkSource != nil {
+				if err := s.checkSource(path, fi); err != nil {
+					return false, err
+				}
+			}
+			return true, nil
 		}
 		path, f, found, err := scanTree(root, match)
 		if err != nil {
@@ -240,9 +251,7 @@ func (s *Source) locateCursorLocked(pos cursorState, hint string) (*locatedFile,
 			}, true, nil
 		}
 	}
-	if firstErr != nil {
-		return nil, false, firstErr
-	}
+
 	return nil, false, nil
 }
 
@@ -316,11 +325,12 @@ func (s *Source) resumeEmptyLocked() error {
 			s.warn("handoff path hint update failed", "path", loc.path, "err", err)
 		}
 		s.startFromPending = false
+		s.ensureWatcherLocked()
 		s.watchCurrentLocked()
 		return nil
 	}
 
-	snap, err := openSnapshot(s.path)
+	snap, err := s.openSnapshot(s.path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			s.setLagLocked(0, false)
@@ -347,14 +357,10 @@ func (s *Source) resumeEmptyLocked() error {
 
 // resumeFromCursorLocked 对应非空 state cursor 的恢复。
 func (s *Source) resumeFromCursorLocked(cursor source.Cursor) error {
-	var pos cursorState
-	if err := jsonUnmarshalCursor(cursor, &pos); err != nil {
-		return fmt.Errorf("%w: undecodable cursor: %v", source.ErrReset, err)
-	}
-	if err := validateCursor(pos); err != nil {
+	pos, err := parseCursor(cursor)
+	if err != nil {
 		return err
 	}
-
 	idx, pendingEntries := s.pendingEntriesAfterCursorLocked(pos)
 	hint := ""
 	if idx >= 0 && s.journal != nil && idx < len(s.journal.entries) {
@@ -366,6 +372,26 @@ func (s *Source) resumeFromCursorLocked(cursor source.Cursor) error {
 		return fmt.Errorf("%w: locate current file: %v", source.ErrHandoffLost, err)
 	}
 	if found {
+		// 已经写入新交接条目、尚未保存新起点时，旧游标仍指向上一代。
+		if loc.idOK && s.journal != nil {
+			match, x := verifiedGeneration(s.journal.entries, pos, loc)
+			if x != nil {
+				loc.f.Close()
+				return x
+			}
+			if match >= 0 && (loc.prefixOK || match > idx) {
+				// 不得为了处理同 inode 就地改写而跳过另一个 inode。
+				for j := idx + 1; j < match; j++ {
+					entry := s.journal.entries[j]
+					if entry.Dev != loc.dev || entry.Ino != loc.ino {
+						loc.f.Close()
+						return fmt.Errorf("%w: intervening handoff entry", source.ErrHandoffLost)
+					}
+				}
+				idx = match
+				pendingEntries = s.journal.entries[idx+1:]
+			}
+		}
 		if loc.size < pos.Offset {
 			_ = loc.f.Close()
 			if len(pendingEntries) > 0 {
@@ -428,7 +454,7 @@ func (s *Source) resumeFromCursorLocked(cursor source.Cursor) error {
 	}
 
 	// 没有 pending：按当前 path 做身份校验/重置。
-	snap, serr := openSnapshot(s.path)
+	snap, serr := s.openSnapshot(s.path)
 	if serr != nil {
 		if errors.Is(serr, os.ErrNotExist) {
 			s.cleanupJournalBeforeIndexLocked(idx)
@@ -492,6 +518,7 @@ func (s *Source) advanceToPendingLocked(idlePolls int, setSwitchPending bool) er
 	s.startFromPending = false
 	s.rotated = len(s.pending) > 0
 	s.refreshLagLocked()
+	s.ensureWatcherLocked()
 	s.watchCurrentLocked()
 	if idlePolls > 0 {
 		s.warn("drain window expired; switching to pinned rotated file",
@@ -510,7 +537,7 @@ func (s *Source) advanceToPendingLocked(idlePolls int, setSwitchPending bool) er
 // openPathForNewEpochLocked 处理“当前位置失效、没有可接续的 pending”时，
 // 重新从当前 path 的 offset 0 开始新 epoch。保留 pending 队列。
 func (s *Source) openPathForNewEpochLocked() error {
-	snap, err := openSnapshot(s.path)
+	snap, err := s.openSnapshot(s.path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			s.setLagLocked(0, false)
@@ -561,6 +588,7 @@ func (s *Source) openPathForNewEpochLocked() error {
 	s.startFromPending = false
 	s.rotated = len(s.pending) > 0
 	s.refreshLagLocked()
+	s.ensureWatcherLocked()
 	s.watchCurrentLocked()
 	return nil
 }
@@ -595,6 +623,7 @@ func (s *Source) StartEpoch(ctx context.Context) (source.Cursor, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.replayEnd = 0
 
 	switch {
 	case s.switchPending && s.f != nil:
@@ -607,6 +636,7 @@ func (s *Source) StartEpoch(ctx context.Context) (source.Cursor, error) {
 		s.startFromPending = false
 		s.rotated = len(s.pending) > 0
 		s.refreshLagLocked()
+		s.ensureWatcherLocked()
 		s.watchCurrentLocked()
 		return s.cursorLocked()
 

@@ -114,10 +114,10 @@ type Line struct {
 // LineSource 是原始行级接口：一次返回一批完整物理行，不认识多行规则、
 // 超时、sink 或 DLQ。没有换行符的半行永远不返回。
 //
-// NextLines 必须以不推进位置的方式读取，在成功返回前检查 ctx；ctx 已
-// 取消/超时时不得返回任何行或推进位置。它不得返回空成功批次，也不得在
-// 同一次返回里给出旧行和 ErrReset/ErrTruncated（先返回可交付的旧行，
-// 下一次调用再返回错误）。
+// NextLines 在成功返回前不得推进位置，成功返回时一次性提交本批位置。
+// 返回前检查 ctx：ctx 已取消/超时时不得返回任何行或推进位置。它不得
+// 返回空成功批次，也不得在同一次返回里给出旧行和 ErrReset/ErrTruncated
+// （先返回可交付的旧行，下一次调用再返回错误）。
 type LineSource interface {
 	ID() record.StreamID
 	Resume(cursor Cursor) error

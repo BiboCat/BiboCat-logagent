@@ -5,6 +5,8 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io/fs"
+	"logagent/internal/durable"
+	"logagent/internal/source"
 	"os"
 	"path/filepath"
 	"strings"
@@ -78,8 +80,8 @@ type locatedFile struct {
 	prefixOK bool
 }
 
-func tryOpenEntry(path string, e handoffEntry) (*locatedFile, error) {
-	f, err := os.Open(path)
+func (s *Source) tryOpenEntry(path string, e handoffEntry) (*locatedFile, error) {
+	f, err := s.openRegular(path)
 	if err != nil {
 		return nil, err
 	}
@@ -149,8 +151,8 @@ func cursorPrefixOK(pos cursorState, f *os.File) (bool, error) {
 	return true, nil
 }
 
-func tryOpenCursor(path string, pos cursorState) (*locatedFile, error) {
-	f, err := os.Open(path)
+func (s *Source) tryOpenCursor(path string, pos cursorState) (*locatedFile, error) {
+	f, err := s.openRegular(path)
 	if err != nil {
 		return nil, err
 	}
@@ -199,7 +201,7 @@ func findCursorEntryIndex(entries []handoffEntry, pos cursorState) int {
 			if e.Dev != pos.Dev || e.Ino != pos.Ino {
 				continue
 			}
-			if pos.HeadLen > 0 && pos.HeadLen == e.HeadLen && pos.Head != e.Head {
+			if pos.HeadLen != e.HeadLen || pos.Head != e.Head {
 				continue
 			}
 			return i
@@ -331,7 +333,7 @@ func (sc *treeScanner) walk(dir string, depth int) {
 			return
 		}
 		p := filepath.Join(dir, de.Name())
-		f, oerr := os.Open(p)
+		f, oerr := durable.OpenRegular(p)
 		if oerr != nil {
 			sc.noteErr("open %s: %v", p, oerr)
 			continue
@@ -433,4 +435,39 @@ func formatEntryPath(e handoffEntry) string {
 		return fmt.Sprintf("dev=%d ino=%d", e.Dev, e.Ino)
 	}
 	return strings.TrimSpace(e.Path)
+}
+
+// verifiedGeneration 优先精确匹配 cursor，其次匹配唯一且通过校验的前缀。
+// 仅凭 inode 无法区分连续的就地改写。
+func verifiedGeneration(entries []handoffEntry, pos cursorState, loc *locatedFile) (int, error) {
+	best, score := -1, 0
+	ambiguous := false
+	for i, e := range entries {
+		if !e.IDOK || e.Dev != loc.dev || e.Ino != loc.ino {
+			continue
+		}
+		ok, err := verifyEntryPrefix(e, loc.f)
+		if err != nil {
+			return -1, err
+		}
+		if !ok {
+			continue
+		}
+		rank := 1
+		if e.HeadLen > 0 {
+			rank = 2
+		}
+		if e.Head != "" && e.HeadLen == pos.HeadLen && e.Head == pos.Head {
+			rank = 3
+		}
+		if rank > score {
+			best, score, ambiguous = i, rank, false
+		} else if rank == score {
+			ambiguous = true
+		}
+	}
+	if ambiguous {
+		return -1, fmt.Errorf("%w: ambiguous handoff generation for %s", source.ErrHandoffLost, loc.path)
+	}
+	return best, nil
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -218,7 +219,11 @@ func testLogger() *slog.Logger {
 
 func newTracker(t *testing.T) *state.Tracker {
 	t.Helper()
-	store, err := state.OpenFileStore(t.TempDir())
+	dir := t.TempDir()
+	if e := os.Chmod(dir, 0700); e != nil {
+		t.Fatal(e)
+	}
+	store, err := state.OpenFileStore(dir)
 	if err != nil {
 		t.Fatalf("OpenFileStore: %v", err)
 	}
@@ -482,7 +487,7 @@ func (b *syncBuffer) String() string {
 	return b.buf.String()
 }
 
-// TestRunJoinsHeartbeatBeforeReturning 锁定 plan 第 2 条：
+// TestRunJoinsHeartbeatBeforeReturning 锁定：
 // Run 返回之前必须等 heartbeat 退出，否则 main 随后关闭 source 时
 // heartbeat 的 Snapshot 还可能访问已经关闭的源。
 func TestRunJoinsHeartbeatBeforeReturning(t *testing.T) {
@@ -538,7 +543,7 @@ func waitForSnapshot(t *testing.T, p *Pipeline, cond func(Stats) bool) Stats {
 	return st
 }
 
-// TestSnapshotLagIncludesInFlightBatch 锁定 plan 第 3 条：
+// TestSnapshotLagIncludesInFlightBatch 锁定：
 // sink.Write 阻塞时，已从源读出但尚未 ack 的批次必须继续计入 lag，
 // 不能显示成 0。
 func TestSnapshotLagIncludesInFlightBatch(t *testing.T) {
@@ -586,7 +591,7 @@ func TestSnapshotLagIncludesInFlightBatch(t *testing.T) {
 	}
 }
 
-// TestSnapshotLagKnownDistinguishesUnknownFromZero 锁定 plan 第 5 条：
+// TestSnapshotLagKnownDistinguishesUnknownFromZero 锁定：
 // lag_known=false 与 lag_bytes=0 必须是两件不同的事。
 func TestSnapshotLagKnownDistinguishesUnknownFromZero(t *testing.T) {
 	const stream = record.StreamID("s")

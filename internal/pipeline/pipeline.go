@@ -94,7 +94,7 @@ func (e *SinkWriteError) Unwrap() error { return e.Err }
 
 // Run 持续采集直到 ctx 取消或遇到终止性错误。
 //
-// 启动时与运行中的分支选择对应 docs/architecture.md §5 的 R1–R10。
+// 启动时与运行中的分支选择对应 docs/architecture.md §8 的 R1–R14。
 func (p *Pipeline) Run(ctx context.Context) error {
 	stream := p.src.ID()
 

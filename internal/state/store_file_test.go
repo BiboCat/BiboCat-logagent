@@ -14,6 +14,9 @@ func now() time.Time { return time.Now().UTC() }
 // TestFileStoreRoundTrip 验证基本写入与读回。
 func TestFileStoreRoundTrip(t *testing.T) {
 	dir := t.TempDir()
+	if e := os.Chmod(dir, 0700); e != nil {
+		t.Fatal(e)
+	}
 
 	s, err := OpenFileStore(dir)
 	if err != nil {
@@ -47,6 +50,9 @@ func TestFileStoreRoundTrip(t *testing.T) {
 // TestFileStoreLastWriteWins 验证同一流多次写入时后写的生效。
 func TestFileStoreLastWriteWins(t *testing.T) {
 	dir := t.TempDir()
+	if e := os.Chmod(dir, 0700); e != nil {
+		t.Fatal(e)
+	}
 	s, _ := OpenFileStore(dir)
 	stream := record.StreamID("s")
 
@@ -68,6 +74,9 @@ func TestFileStoreLastWriteWins(t *testing.T) {
 // 撕裂的尾部必须被丢弃，并用更早的进度恢复——宁可重复，不可丢失。
 func TestFileStoreTornTailIsDiscarded(t *testing.T) {
 	dir := t.TempDir()
+	if e := os.Chmod(dir, 0700); e != nil {
+		t.Fatal(e)
+	}
 	s, _ := OpenFileStore(dir)
 	good := record.StreamID("good")
 	_ = s.Append(Position{Stream: good, Epoch: 0, Cursor: "c-good", Offset: 10, Updated: now()})
@@ -117,6 +126,9 @@ func TestFileStoreTornTailIsDiscarded(t *testing.T) {
 // TestFileStoreRejectsBadCRC 验证校验和不匹配的行被拒绝。
 func TestFileStoreRejectsBadCRC(t *testing.T) {
 	dir := t.TempDir()
+	if e := os.Chmod(dir, 0700); e != nil {
+		t.Fatal(e)
+	}
 	s, _ := OpenFileStore(dir)
 	stream := record.StreamID("s")
 	_ = s.Append(Position{Stream: stream, Epoch: 0, Cursor: "c1", Offset: 10, Updated: now()})
@@ -146,8 +158,12 @@ func TestFileStoreRejectsBadCRC(t *testing.T) {
 
 	s2, _ := OpenFileStore(dir)
 	got, err := s2.Load()
-	if err != nil {
-		t.Fatalf("Load: %v", err)
+	if err == nil {
+		t.Fatal("完整坏行必须报错")
+	}
+	b, err = os.ReadFile(path)
+	if err != nil || string(b) != string(tampered) {
+		t.Fatal("原件被修改")
 	}
 	if _, ok := got[stream]; ok {
 		t.Fatal("校验和不匹配的记录绝不能被信任")
@@ -157,6 +173,9 @@ func TestFileStoreRejectsBadCRC(t *testing.T) {
 // TestFileStoreMissingFile 验证首次启动（没有状态文件）不是错误。
 func TestFileStoreMissingFile(t *testing.T) {
 	dir := t.TempDir()
+	if e := os.Chmod(dir, 0700); e != nil {
+		t.Fatal(e)
+	}
 	s, err := OpenFileStore(dir)
 	if err != nil {
 		t.Fatalf("OpenFileStore: %v", err)

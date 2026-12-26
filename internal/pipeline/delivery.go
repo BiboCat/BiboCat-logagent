@@ -121,6 +121,9 @@ func (p *Pipeline) deliverBatch(ctx context.Context, batch []record.Record, ack 
 			if p.canceled(ctx, err) {
 				return context.Canceled
 			}
+			if errors.Is(err, sink.ErrUnsafeOutput) {
+				return err
+			}
 			failure, hint := sink.Classify(err)
 
 			if failure != sink.Permanent {
@@ -180,6 +183,9 @@ func (p *Pipeline) deliverBatch(ctx context.Context, batch []record.Record, ack 
 		p.addSendFailure()
 		if p.canceled(ctx, err) {
 			return context.Canceled
+		}
+		if errors.Is(err, sink.ErrUnsafeOutput) {
+			return err
 		}
 		failure, hint := sink.Classify(err)
 		if failure != sink.Permanent {

@@ -21,6 +21,7 @@ import (
 
 	"logagent/internal/config"
 	"logagent/internal/dlq"
+	"logagent/internal/durable"
 	"logagent/internal/pipeline"
 	"logagent/internal/sink"
 	sinkfile "logagent/internal/sink/file"
@@ -33,7 +34,7 @@ import (
 	"logagent/internal/version"
 )
 
-// 优雅退出的上限（NFR-10 / AC-12）：到点必须退出，不能无限等。
+// 优雅退出的上限（FR-10 / AC-12）：到点必须退出，不能无限等。
 const shutdownTimeout = 5 * time.Second
 
 // 看门狗超时后的退出码。要求只是非零；和永久错误共用 1，
@@ -128,12 +129,106 @@ func run() error {
 	stopWatchdog := startShutdownWatchdog(ctx, shutdownTimeout)
 	defer stopWatchdog()
 
+	lock, err := durable.Lock(cfg.StateDir)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if err = cfg.Validate(); err != nil {
+		return err
+	}
+	for _, dir := range []string{"handoff", "multiline", "dlq"} {
+		if dir == "multiline" && cfg.Sources[0].Multiline == nil {
+			continue
+		}
+		if err = durable.Check(filepath.Join(cfg.StateDir, dir), true); err != nil {
+			return err
+		}
+	}
+	for _, path := range cfg.Outputs() {
+		if cfg.Sources[0].Multiline == nil && filepath.Dir(path) == filepath.Join(cfg.StateDir, "multiline") {
+			continue
+		}
+		if err = durable.Check(path, false); err != nil {
+			return err
+		}
+	}
 	store, err := state.OpenFileStore(cfg.StateDir)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = store.Close() }()
 
+	opts := []logfile.Option{
+		logfile.WithLogger(logger),
+		logfile.WithSourceCheck(func(path string, fi os.FileInfo) error {
+			if e := durable.Verify(lock); e != nil {
+				return fmt.Errorf("state lock: %v", e)
+			}
+			return cfg.CheckSource(path, fi)
+		}),
+		logfile.WithStateDir(cfg.StateDir),
+	}
+	if cfg.DrainWindowMS > 0 {
+		opts = append(opts, logfile.WithDrainWindow(
+			time.Duration(cfg.DrainWindowMS)*time.Millisecond))
+	}
+	src, err := logfile.New(
+		cfg.InstanceID,
+		cfg.Sources[0].Path,
+		200*time.Millisecond,
+		64*1024,
+		cfg.MaxLineBytes,
+		opts...,
+	)
+	if err != nil {
+
+		return err
+	}
+
+	wrapperOpts := []multiline.Option{
+		multiline.WithMaxLineBytes(cfg.MaxLineBytes),
+		multiline.WithStateDir(cfg.StateDir),
+	}
+	mc := cfg.Sources[0].Multiline
+	if mc != nil {
+		pattern, perr := regexp.Compile(mc.StartPattern)
+		if perr != nil {
+			_ = src.Close()
+
+			return fmt.Errorf("main: compile multiline.start_pattern: %w", perr)
+		}
+		wrapperOpts = append(wrapperOpts,
+			multiline.WithPattern(pattern),
+			multiline.WithTimeout(time.Duration(mc.EffectiveTimeoutMS())*time.Millisecond),
+		)
+	}
+	wrapped, err := multiline.New(src, wrapperOpts...)
+	if err != nil {
+		_ = src.Close()
+
+		return err
+	}
+
+	defer wrapped.Close()
+	positions, err := store.Inspect()
+	if err != nil {
+		return err
+	}
+	boundary, err := wrapped.Inspect()
+	if err != nil {
+		return err
+	}
+	pos := positions[src.ID()]
+	if err = src.Inspect(pos.Cursor, pos.Offset, boundary); err != nil {
+		return fmt.Errorf("recover %s: %w", src.ID(), err)
+	}
+	var recorderTail *durable.Tail
+	if cfg.Sink.Type == "recorder" {
+		if recorderTail, err = recorder.Inspect(filepath.Join(cfg.Sink.Dir, "sink.jsonl")); err != nil {
+			return err
+		}
+	}
 	tracker, err := state.New(store)
 	if err != nil {
 		return err
@@ -154,56 +249,10 @@ func run() error {
 		}
 	}
 
-	sk, err := buildSink(cfg)
+	sk, err := openSink(cfg, recorderTail)
 	if err != nil {
 		return err
 	}
-
-	opts := []logfile.Option{
-		logfile.WithLogger(logger),
-		logfile.WithStateDir(cfg.StateDir),
-	}
-	if cfg.DrainWindowMS > 0 {
-		opts = append(opts, logfile.WithDrainWindow(
-			time.Duration(cfg.DrainWindowMS)*time.Millisecond))
-	}
-	src, err := logfile.New(
-		cfg.InstanceID,
-		cfg.Sources[0].Path,
-		200*time.Millisecond,
-		64*1024,
-		cfg.MaxLineBytes,
-		opts...,
-	)
-	if err != nil {
-		_ = sk.Close(context.Background())
-		return err
-	}
-
-	wrapperOpts := []multiline.Option{
-		multiline.WithMaxLineBytes(cfg.MaxLineBytes),
-		multiline.WithStateDir(cfg.StateDir),
-	}
-	mc := cfg.Sources[0].Multiline
-	if mc != nil {
-		pattern, perr := regexp.Compile(mc.StartPattern)
-		if perr != nil {
-			_ = src.Close()
-			_ = sk.Close(context.Background())
-			return fmt.Errorf("main: compile multiline.start_pattern: %w", perr)
-		}
-		wrapperOpts = append(wrapperOpts,
-			multiline.WithPattern(pattern),
-			multiline.WithTimeout(time.Duration(mc.EffectiveTimeoutMS())*time.Millisecond),
-		)
-	}
-	wrapped, err := multiline.New(src, wrapperOpts...)
-	if err != nil {
-		_ = src.Close()
-		_ = sk.Close(context.Background())
-		return err
-	}
-	defer func() { _ = wrapped.Close() }()
 
 	logger.Info("starting",
 		"version", version.Version,
@@ -309,13 +358,14 @@ func startShutdownWatchdog(ctx context.Context, timeout time.Duration) func() {
 //
 // 这里用 switch 而不是插件注册表（决策 D9：编译期插件）。
 // 等写到第 3、第 4 个 sink，重复真的出现了再抽——现在抽的是想象出来的共性。
-func buildSink(cfg *config.Config) (sink.Sink, error) {
+func buildSink(cfg *config.Config) (sink.Sink, error) { return openSink(cfg, nil) }
+func openSink(cfg *config.Config, tail *durable.Tail) (sink.Sink, error) {
 	switch cfg.Sink.Type {
 	case "stdout":
 		return stdout.New(os.Stdout), nil
 
 	case "recorder":
-		return recorder.New(filepath.Join(cfg.Sink.Dir, "sink.jsonl"))
+		return recorder.OpenInspected(filepath.Join(cfg.Sink.Dir, "sink.jsonl"), tail)
 
 	case "file":
 		return sinkfile.New(cfg.Sink.Dir)

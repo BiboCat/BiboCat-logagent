@@ -78,6 +78,7 @@ func WithClock(c Clock) Option {
 
 // Wrapper 把 LineSource 包装成 RecordSource。
 type Wrapper struct {
+	replay       bool
 	src          source.LineSource
 	stream       record.StreamID
 	pattern      *regexp.Regexp // nil = 单行模式
@@ -150,6 +151,7 @@ func (w *Wrapper) ID() record.StreamID { return w.stream }
 func (w *Wrapper) Resume(cursor source.Cursor) error {
 	w.open = nil
 	w.pendingErr = nil
+	w.replay = false
 	w.boundaryKey = ""
 	w.setBuffered(0)
 	w.setPending(0, 0)
@@ -169,7 +171,22 @@ func (w *Wrapper) Resume(cursor source.Cursor) error {
 			w.boundaryKey = keys[0]
 		}
 	}
-	return w.src.Resume(cursor)
+	if e := w.src.Resume(cursor); e != nil {
+		return e
+	}
+	if r, ok := w.src.(interface {
+		ReplayBoundary(source.PositionKey) (bool, error)
+	}); ok && w.boundaryKey != "" {
+		active, e := r.ReplayBoundary(w.boundaryKey)
+		if e != nil {
+			return e
+		}
+		w.replay = active
+		if !active {
+			w.boundaryKey = ""
+		}
+	}
+	return nil
 }
 
 // Close 转发关闭并丢弃内存缓冲。缓冲不是 ack 水位。
@@ -195,7 +212,7 @@ func (w *Wrapper) NextRecords(ctx context.Context) ([]source.RecordEntry, error)
 
 		// 包装器没有在运行时（例如 sink 投递阻塞）经过的时间也要在恢复
 		// 调用时补做：先超时收尾并返回，不先读取新行。
-		if w.pattern != nil && w.open != nil &&
+		if !w.replay && w.pattern != nil && w.open != nil &&
 			w.clock.Now().Sub(w.lastLineAt) >= w.timeout {
 			rec := w.closeOpen()
 			key := rec.EndKey
@@ -206,6 +223,9 @@ func (w *Wrapper) NextRecords(ctx context.Context) ([]source.RecordEntry, error)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
+			}
+			if w.replay {
+				return nil, fmt.Errorf("multiline replay interrupted: %v", err)
 			}
 			return w.handleSourceError(err)
 		}
@@ -297,7 +317,7 @@ func (w *Wrapper) handleSourceError(err error) ([]source.RecordEntry, error) {
 
 // waitForLines 等待行源。存在未闭合记录时，用计时器取消等待来主动收尾。
 func (w *Wrapper) waitForLines(parent context.Context) ([]source.Line, bool, error) {
-	if w.pattern == nil || w.open == nil {
+	if w.replay || w.pattern == nil || w.open == nil {
 		lines, err := w.src.NextLines(parent)
 		if err != nil {
 			if parent.Err() != nil {
@@ -395,6 +415,7 @@ func (w *Wrapper) processLines(lines []source.Line) ([]source.RecordEntry, error
 			if w.open != nil {
 				records = append(records, w.closeOpen())
 			}
+			w.replay = false
 			w.boundaryKey = ""
 		}
 	}
@@ -493,6 +514,7 @@ func (w *Wrapper) StartEpoch(ctx context.Context) (source.Cursor, error) {
 		if err := w.store.Clear(); err != nil {
 			return "", fmt.Errorf("multiline: clear timeout boundary: %w", err)
 		}
+		w.replay = false
 		w.boundaryKey = ""
 	}
 	w.pendingErr = nil
@@ -586,4 +608,18 @@ func (w *Wrapper) setPending(records int, bytes int64) {
 	w.pendingRecords = records
 	w.pendingBytes = bytes
 	w.statsMu.Unlock()
+}
+
+func (w *Wrapper) Inspect() (source.PositionKey, error) {
+	if w.store == nil {
+		return "", nil
+	}
+	keys, e := w.store.Load()
+	if e != nil {
+		return "", fmt.Errorf("multiline preflight: %w", e)
+	}
+	if len(keys) == 0 {
+		return "", nil
+	}
+	return keys[0], nil
 }
