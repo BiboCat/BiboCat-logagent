@@ -2,6 +2,7 @@ package state
 
 import (
 	"bytes"
+	"io"
 	"logagent/internal/durable"
 	"os"
 	"path/filepath"
@@ -43,7 +44,7 @@ func TestAuditReadEIO(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer f.Close()
-	err := durable.ScanLines(auditReader{f}, true, func([]byte) error { return nil })
+	err := durable.ScanLines(auditReader{f}, true, func([]byte, *io.SectionReader) error { return nil })
 	after, e := os.ReadFile(path)
 	if e != nil {
 		t.Fatal(e)

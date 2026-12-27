@@ -501,6 +501,17 @@ func (s *Source) advanceToPendingLocked(idlePolls int, setSwitchPending bool) er
 		p.path = loc.path
 		s.updateJournalPathForEntryLocked(pinnedToEntry(p), p.path)
 	}
+	// 已经 pin 的后继也可能在等待旧文件排空期间增加链接。
+	// 必须在清理交接记录、关闭旧 fd 或切换 epoch 之前复核。
+	if s.checkSource != nil {
+		fi, err := p.f.Stat()
+		if err != nil {
+			return err
+		}
+		if err := s.checkSource(p.path, fi); err != nil {
+			return err
+		}
+	}
 	s.cleanupJournalBeforeCurrentLocked()
 	s.pending = s.pending[1:]
 	_ = s.closeCurrentLocked()

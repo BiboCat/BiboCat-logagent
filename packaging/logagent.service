@@ -1,0 +1,30 @@
+[Unit]
+Description=Logagent local log collector
+After=local-fs.target
+StartLimitIntervalSec=60
+StartLimitBurst=3
+
+[Service]
+Type=exec
+User=logagent
+Group=logagent
+WorkingDirectory=/var/lib/logagent
+UMask=0077
+ExecStartPre=/usr/bin/logagent --config /etc/logagent/config.json --check
+ExecStart=/usr/bin/logagent --config /etc/logagent/config.json
+Restart=on-failure
+RestartSec=5s
+KillSignal=SIGTERM
+TimeoutStopSec=12s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/logagent
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+CapabilityBoundingSet=
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

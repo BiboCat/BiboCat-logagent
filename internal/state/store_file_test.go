@@ -1,3 +1,5 @@
+//go:build linux
+
 package state
 
 import (
@@ -53,14 +55,18 @@ func TestFileStoreLastWriteWins(t *testing.T) {
 	if e := os.Chmod(dir, 0700); e != nil {
 		t.Fatal(e)
 	}
-	s, _ := OpenFileStore(dir)
+	s := mustOpenStore(t, dir)
 	stream := record.StreamID("s")
 
-	_ = s.Append(Position{Stream: stream, Epoch: 0, Cursor: "c1", Offset: 10, Updated: now()})
-	_ = s.Append(Position{Stream: stream, Epoch: 0, Cursor: "c2", Offset: 20, Updated: now()})
+	if err := s.Append(Position{Stream: stream, Epoch: 0, Cursor: "c1", Offset: 10, Updated: now()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Append(Position{Stream: stream, Epoch: 0, Cursor: "c2", Offset: 20, Updated: now()}); err != nil {
+		t.Fatal(err)
+	}
 	_ = s.Close()
 
-	s2, _ := OpenFileStore(dir)
+	s2 := mustOpenStore(t, dir)
 	got, err := s2.Load()
 	if err != nil {
 		t.Fatalf("Load: %v", err)
@@ -77,9 +83,11 @@ func TestFileStoreTornTailIsDiscarded(t *testing.T) {
 	if e := os.Chmod(dir, 0700); e != nil {
 		t.Fatal(e)
 	}
-	s, _ := OpenFileStore(dir)
+	s := mustOpenStore(t, dir)
 	good := record.StreamID("good")
-	_ = s.Append(Position{Stream: good, Epoch: 0, Cursor: "c-good", Offset: 10, Updated: now()})
+	if err := s.Append(Position{Stream: good, Epoch: 0, Cursor: "c-good", Offset: 10, Updated: now()}); err != nil {
+		t.Fatal(err)
+	}
 	_ = s.Close()
 
 	path := filepath.Join(dir, "state.log")
@@ -100,7 +108,7 @@ func TestFileStoreTornTailIsDiscarded(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 
-	s2, _ := OpenFileStore(dir)
+	s2 := mustOpenStore(t, dir)
 	got, err := s2.Load()
 	if err != nil {
 		t.Fatalf("Load: %v", err)
@@ -129,9 +137,11 @@ func TestFileStoreRejectsBadCRC(t *testing.T) {
 	if e := os.Chmod(dir, 0700); e != nil {
 		t.Fatal(e)
 	}
-	s, _ := OpenFileStore(dir)
+	s := mustOpenStore(t, dir)
 	stream := record.StreamID("s")
-	_ = s.Append(Position{Stream: stream, Epoch: 0, Cursor: "c1", Offset: 10, Updated: now()})
+	if err := s.Append(Position{Stream: stream, Epoch: 0, Cursor: "c1", Offset: 10, Updated: now()}); err != nil {
+		t.Fatal(err)
+	}
 	_ = s.Close()
 
 	path := filepath.Join(dir, "state.log")
@@ -156,7 +166,7 @@ func TestFileStoreRejectsBadCRC(t *testing.T) {
 		t.Fatalf("WriteFile: %v", err)
 	}
 
-	s2, _ := OpenFileStore(dir)
+	s2 := mustOpenStore(t, dir)
 	got, err := s2.Load()
 	if err == nil {
 		t.Fatal("完整坏行必须报错")
@@ -187,4 +197,12 @@ func TestFileStoreMissingFile(t *testing.T) {
 	if len(got) != 0 {
 		t.Fatalf("空目录应返回空进度，实际 %d 条", len(got))
 	}
+}
+func mustOpenStore(t *testing.T, dir string) *FileStore {
+	t.Helper()
+	s, err := OpenFileStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
 }

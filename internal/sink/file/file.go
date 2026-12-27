@@ -16,9 +16,9 @@ package file
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 
 	"logagent/internal/durable"
 	"logagent/internal/record"
@@ -27,18 +27,19 @@ import (
 
 // Sink 把每条记录写成一个文件。
 type Sink struct {
-	dir string
+	root *os.File
 }
 
-// New 创建 sink。dir 不存在时会在写入时按需创建。
+// New 创建 sink。初始化时创建并固定可信根目录。
 func New(dir string) (*Sink, error) {
 	if dir == "" {
 		return nil, fmt.Errorf("file sink: empty dir")
 	}
-	if _, err := durable.EnsureDir(dir, 0o700); err != nil {
+	root, err := durable.OutputRoot(dir, true)
+	if err != nil {
 		return nil, fmt.Errorf("file sink: %w", err)
 	}
-	return &Sink{dir: dir}, nil
+	return &Sink{root: root}, nil
 }
 
 // Name 实现 sink.Sink。
@@ -72,51 +73,19 @@ func (s *Sink) Write(ctx context.Context, batch []record.Record) error {
 func (s *Sink) writeOne(r record.Record) error {
 	id := r.Key().ID()
 
-	dir := filepath.Join(s.dir, id[:2])
-	if _, err := durable.EnsureDir(dir, 0o700); err != nil {
-		return &sink.SinkError{Op: "file sink mkdir", Failure: sink.Retryable, Err: err}
-	}
-
 	b, err := json.Marshal(sink.ToWire(r))
 	if err != nil {
 		return &sink.SinkError{Op: "file sink marshal", Failure: sink.Retryable, Err: err}
 	}
 	b = append(b, '\n')
 
-	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	err = durable.PublishOutput(s.root, id, b)
+	if errors.Is(err, durable.ErrUnsafePath) {
+		return fmt.Errorf("%w: %w", sink.ErrUnsafeOutput, err)
+	}
 	if err != nil {
-		return &sink.SinkError{Op: "file sink create temp", Failure: sink.Retryable, Err: err}
-	}
-	tmpName := tmp.Name()
-	// 失败路径上清理临时文件；成功 rename 后把 tmpName 置空，避免误删。
-	defer func() {
-		if tmpName != "" {
-			_ = os.Remove(tmpName)
-		}
-	}()
-
-	if _, err := tmp.Write(b); err != nil {
-		_ = tmp.Close()
-		return &sink.SinkError{Op: "file sink write temp", Failure: sink.Retryable, Err: err}
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return &sink.SinkError{Op: "file sink fsync temp", Failure: sink.Retryable, Err: err}
-	}
-	if err := tmp.Close(); err != nil {
-		return &sink.SinkError{Op: "file sink close temp", Failure: sink.Retryable, Err: err}
-	}
-
-	if err := os.Rename(tmpName, filepath.Join(dir, id+".json")); err != nil {
-		return &sink.SinkError{Op: "file sink rename", Failure: sink.Retryable, Err: err}
-	}
-	tmpName = ""
-	// rename 只保证目录内容的原子替换；目录项本身要 fsync 之后才抗掉电。
-	if err := durable.SyncDir(dir); err != nil {
-		return &sink.SinkError{Op: "file sink fsync dir", Failure: sink.Retryable, Err: err}
+		return &sink.SinkError{Op: "file publish", Failure: sink.Retryable, Err: err}
 	}
 	return nil
 }
-
-// Close 实现 sink.Sink。无内部缓冲需要刷出。
-func (s *Sink) Close(ctx context.Context) error { return nil }
+func (s *Sink) Close(ctx context.Context) error { return s.root.Close() }

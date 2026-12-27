@@ -2,14 +2,18 @@ package durable
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 )
 
+const scanBlock = 64 << 10
+
 type LineFile interface {
 	io.Reader
+	io.ReaderAt
 	Stat() (os.FileInfo, error)
 	Truncate(int64) error
 	Sync() error
@@ -21,16 +25,26 @@ type Tail struct {
 	good int64
 }
 
-func (t *Tail) Inspect(f LineFile, check func([]byte) error) error {
+// Inspect passes short lines directly. For long lines the callback receives only a bounded view into the original file.
+func (t *Tail) Inspect(f LineFile, check func([]byte, *io.SectionReader) error) error {
 	*t = Tail{}
 	before, e := f.Stat()
 	if e != nil {
 		return fmt.Errorf("stat: %w", e)
 	}
-	br := bufio.NewReader(f)
+	br := bufio.NewReaderSize(f, scanBlock)
+	var offset int64
+	var short bytes.Buffer
 	var good int64
 	for {
-		line, e := br.ReadBytes('\n')
+		part, e := br.ReadSlice('\n')
+		offset += int64(len(part))
+		if offset-good <= scanBlock {
+			short.Write(part)
+		}
+		if e == bufio.ErrBufferFull {
+			continue
+		}
 		if e != nil {
 			if !errors.Is(e, io.EOF) {
 				return fmt.Errorf("read: %w", e)
@@ -39,16 +53,21 @@ func (t *Tail) Inspect(f LineFile, check func([]byte) error) error {
 			if e != nil {
 				return fmt.Errorf("stat: %w", e)
 			}
-			if fi.Size() != good+int64(len(line)) || !unchanged(before, fi) {
+			if fi.Size() != offset || !unchanged(before, fi) {
 				return fmt.Errorf("file changed during scan")
 			}
 			*t = Tail{fi, good}
 			return nil
 		}
-		if e = check(line); e != nil {
+		var line []byte
+		if offset-good <= scanBlock {
+			line = short.Bytes()
+		}
+		if e = check(line, io.NewSectionReader(f, good, offset-good)); e != nil {
 			return fmt.Errorf("byte %d: %w", good, e)
 		}
-		good += int64(len(line))
+		good = offset
+		short.Reset()
 	}
 }
 func unchanged(a, b os.FileInfo) bool {
@@ -78,7 +97,7 @@ func (t Tail) Apply(f LineFile) error {
 	}
 	return nil
 }
-func ScanLines(f LineFile, repair bool, check func([]byte) error) error {
+func ScanLines(f LineFile, repair bool, check func([]byte, *io.SectionReader) error) error {
 	var t Tail
 	if e := t.Inspect(f, check); e != nil {
 		return e

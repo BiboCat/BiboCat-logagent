@@ -5,7 +5,7 @@
 
 BINARY  := logagent
 BIN_DIR := bin
-VERSION ?= 0.2.3
+VERSION ?= 0.2.4
 LDFLAGS := -s -w -X logagent/internal/version.Version=$(VERSION)
 
 .PHONY: all build cross test test-race vet fmt fmt-check docs chaos chaos-rotate chaos-full check clean
@@ -51,7 +51,7 @@ fmt-check:
 docs:
 	python3 tools/checkdocs.py
 
-## 混沌测试：随机 kill -9 后验证不丢不重
+## 混沌测试：按预设间隔强杀并重启，检查序号覆盖、位置键稳定性和键冲突
 chaos: build
 	python3 tools/chaos/run.py --binary ./$(BIN_DIR)/$(BINARY)
 
@@ -74,3 +74,8 @@ check:
 clean:
 	rm -rf $(BIN_DIR)
 	go clean -testcache
+
+.PHONY: package
+package: cross
+	python3 packaging/build.py $(VERSION)
+	cd dist && sha256sum -c SHA256SUMS

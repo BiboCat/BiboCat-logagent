@@ -38,7 +38,7 @@ func TestRunConfigGateHelper(t *testing.T) {
 // “检查通过、启动拒绝”。
 func TestMultiSourceCheckMatchesStartup(t *testing.T) {
 	cfg := filepath.Join(t.TempDir(), "config.json")
-	content := `{"instance_id":"web-01","state_dir":"` + filepath.Join(t.TempDir(), "state") +
+	content := `{"instance_id":"web-01","state_dir":"` + filepath.ToSlash(filepath.Join(t.TempDir(), "state")) +
 		`","sources":[{"path":"/a.log"},{"path":"/b.log"}],"sink":{"type":"stdout"}}`
 	if err := os.WriteFile(cfg, []byte(content), 0o600); err != nil {
 		t.Fatalf("WriteFile: %v", err)

@@ -1,8 +1,8 @@
 # logagent
 
-Linux 单机日志采集 agent。从**可重放的本地源**读日志，切分成记录并附上位置与读取时间，
-以**至少一次**语义交付给 sink；在下方「当前版本限制」声明的边界内保证**不丢**，
-且**重复可被 sink 消除**。
+logagent 在 Linux 上采集可重放的本地日志。整批记录成功交付或按规则写入死信队列后，才确认该批进度。
+崩溃后，已交付但尚未确认的记录可能重发。file 按位置键覆盖同名文件，stdout 和 recorder 不去重。
+可恢复范围见[轮转与崩溃保证的边界](#轮转与崩溃保证的边界)。
 
 ## 文档
 
@@ -24,10 +24,10 @@ Linux 单机日志采集 agent。从**可重放的本地源**读日志，切分�
 | **记录**（record）    | 从流中切分出来的、边界完整的一条日志；单行模式一行一条，多行模式按起始行模式和静默超时切分          |
 | **`epoch`**       | 位置语义的代际编号。源被轮转 / 截断 / inode 复用时自增               |
 | **幂等键**           | `(StreamID, Epoch, Offset, Length)` 四元组的摘要，用于去重 |
-| **水位**（watermark） | 一个进度值。本项目有两个：读取水位、确认水位                          |
+| **水位**（watermark） | 读取水位记录已读位置，确认水位记录已持久化的恢复位置                          |
 | **sink**          | 日志的下游终点                                         |
 | **死信队列**（DLQ）     | 永久失败记录的去处，防止一条毒记录堵死整条流                         |
-| **lag**           | 源端已经产生、但还没被 sink 确认的数据量（字节或秒）                   |
+| **lag**           | `lag_bytes` 统计源端未读、包装器缓冲和投递在途的字节数，结合 `lag_known` 判断是否完整                   |
 
 
 
@@ -35,8 +35,11 @@ Linux 单机日志采集 agent。从**可重放的本地源**读日志，切分�
 
 ## 快速开始
 
+安装包、服务账号、手动启用、日志和卸载步骤见 [Linux 部署说明](docs/deployment.md)。
+在 Linux 中执行 `make package`，产物和 SHA256SUMS 位于 dist。
+
 ```bash
-# 编译（交叉编译到 Linux，开发机可以是任意平台）
+# 以下命令在 Linux 项目根目录执行，需要 Go、Make 和 Python 3
 make build          # → bin/logagent（本机平台）
 make cross          # → bin/logagent-linux-amd64 / arm64
 
@@ -46,7 +49,7 @@ make cross          # → bin/logagent-linux-amd64 / arm64
 # 跑单元测试
 make test
 
-# 跑混沌测试：随机 kill -9 后验证不丢不重
+# 跑混沌测试：按预设间隔强杀并重启，检查序号覆盖和位置键稳定性
 make build && python3 tools/chaos/run.py --binary ./bin/logagent
 
 # 轮转 + SIGUSR1 风暴场景（rename 每 100ms 一次，持续约 10s）
@@ -54,6 +57,13 @@ make chaos-rotate
 
 # 轮转 + kill -9 + SIGUSR1 + SIGTERM 组合场景
 make chaos-full
+```
+
+生产运行与完整测试使用 Linux。Windows 可运行以下可移植测试。持久化、文件身份和 Unix 信号用例须在 Linux 执行。
+
+```powershell
+go test -count=1 ./internal/config ./internal/record ./internal/frame ./internal/sink ./internal/version
+go test -count=1 ./internal/state ./cmd/logagent -run 'Test(Acknowledge|Reset|Tracker|Position|MultiSource|CheckDoes|InvalidRegex)'
 ```
 
 最小可用配置：
@@ -97,7 +107,7 @@ make chaos-full
 
 ## 启动和升级检查
 
-从 v0.2.2 升级时保留原配置、实例名、源路径和整个状态目录。合法的 schema 1、交接日志和多行边界可直接读取。先停止旧实例并备份状态及 recorder 输出。用运行用户执行以下只读检查，把路径换成配置中的实际位置。
+从 v0.2.3 升级时保留实例名、源路径和整个状态目录。状态格式仍为 schema 1。先核对原配置的 null 值、路径和权限。停止旧实例后备份完整状态及输出。用运行用户执行以下只读检查，将示例路径替换为实际路径。
 
 ```sh
 find ./state -printf '%m %u %n %y %p\n'
@@ -107,6 +117,11 @@ stat -c '%a %U %h %F %n' ./out/sink.jsonl  # 使用 recorder 时
 
 核对属主、模式、链接数和类型。状态根目录、handoff、multiline 和 dlq 私有目录应为 0700，锁和私有普通文件为 0600，文件只允许一个硬链接。确认对象真实且归属正确后，可逐项运行 `chmod 700 目录`、`chmod 600 文件`。属主错误由管理员核实后单独更正，不要对共享目录递归修改。recorder 可使用共享父目录，每个实例须有独立输出。源日志权限不变。
 
+- file 模式下，用 `stat -c '%a %U %h %F %n' /实际日志路径` 检查链接数。多硬链接日志会被拒绝，包括与输出无关的链接。更换路径可能改变流身份。
+- 用 `find ./out -printf '%m %u %n %y %p\n'` 核对 file 根及分片为运行用户的 0700 真目录，记录文件为运行用户所有的 0600 单链接普通文件。祖先须由 root 或运行用户所有且不可组写或全局写。共享 sticky 目录下须预先建好可信子目录。路径不可含符号链接。检查模式只核对根及祖先，分片及目标在写入时复核。
+- 仅 `sources[i].multiline` 可以为 null，表示关闭多行。其他字段需要默认值时请省略，重复字段中的 null 也会被检查。
+- 进度和 recorder 恢复按 64 KiB 分块扫描，长行按字段校验，不用当前采集上限裁剪历史记录。恢复后保留的流标识和游标仍占用相应内存。勿单独回退进度，否则可能复用旧键或改变多行切分。
+
 - `--check` 不创建文件或加锁。可检查尚不存在的源。实际运行只接收普通文件，拒绝自身输出及其别名。
 - `multiline.timeout_ms` 默认 2000，必须大于零。 `drain_window_ms` 默认 600，显式零也取默认值。两者均为整数，最大 9223372036854，不接受 null。
 - 状态目录已被另一个实例锁定（`agent.lock` 被占用）时退出 1。检查正在运行的实例，不要删除 agent.lock。单独存在锁文件不代表实例存活。
@@ -114,12 +129,12 @@ stat -c '%a %U %h %F %n' ./out/sink.jsonl  # 使用 recorder 时
 - 正式启动的只读预检全部通过后，才允许清理未换行的状态或 recorder 残尾。修复失败时检查已完成的截断和同步结果，不能假设所有文件自动回滚。
 - 读取变慢不会提前拆开未确认的多行记录。若原结束位置确定不可达，将停止恢复。已交付但尚未确认的记录可能以相同键重发。
 
-## 当前版本限制（v0.2.3）
+## 当前版本限制（v0.2.4）
 
 当前版本只支持**单源、单流**：采集一个具体文件，支持单行记录和“起始行模式＋静默超时”
 的多行记录。文件源使用 Linux inotify 提前唤醒，并以 200ms 轮询兜底：
 
-- 不支持多源、glob、容器 CRI、journald、网络 push、HTTP sink、systemd 集成；
+- 不支持多源、glob、容器 CRI、journald、网络 push、HTTP sink、sd_notify 心跳；
 - 不提供 metrics endpoint；自监控以每分钟心跳与 `SIGUSR1` 即时快照的日志形式导出；
 - `instance_id` 留空时取 hostname，不单独落盘；`state.log` 没有压实；
 - 不提供完整 WAL、组提交、配置热重载；`state.log` 的 `schema` 仍为 1；
@@ -128,7 +143,7 @@ stat -c '%a %U %h %F %n' ./out/sink.jsonl  # 使用 recorder 时
 - 多行只支持起始行模式 + 静默超时，不支持 continuation pattern、negate、`max_lines`
   或内置多行预设。
 
-### 多行记录与超时边界（v0.2.3）
+### 多行记录与超时边界（v0.2.4）
 
 数据流固定为：**文件 → 原始行源 → 多行包装器 → Pipeline（投递/重试/DLQ/ack）
 → sink**。原始行源只返回完整物理行和位置，不认识多行规则；单行模式和多行模式都经过
@@ -166,10 +181,9 @@ stat -c '%a %U %h %F %n' ./out/sink.jsonl  # 使用 recorder 时
   崩溃前已经落盘的超时边界仍然用于恢复已经切出的记录。进程停止、崩溃或停机期间的时间
   不计入；同一进程内 sink 重试/投递阻塞的时间会在恢复调用时补做，超过超时则先收尾并返回，
   新数据在下一次调用读取。
-- **取消**：SIGTERM / context 取消不强制把未闭合记录或缓冲刷成新记录，也不为尚未有归宿的
-  记录推进水位；已经在途且整批都有归宿（sink 成功，或永久失败记录已写入 DLQ）的一批仍按
-  v0.2.1 规则完成确认，然后从最后一次确认位置重读。5 秒退出总预算仍覆盖 source/sink/DLQ
-  关闭和新增的边界写入路径。
+- **取消**：SIGTERM、SIGINT 或上下文取消不强制把未闭合记录或缓冲刷成新记录，也不为尚未有归宿的
+  记录推进水位；已经在途且整批都有归宿（sink 成功，或永久失败记录已写入 DLQ）的一批仍可完成确认。
+  重启后从最后一次持久化的确认位置续读。收到停止信号后，清理和最终诊断共用 5 秒预算，超时直接以 1 退出。
 - **指标**：心跳和 `SIGUSR1` 同时输出 `pending_records`（包装器当前未闭合记录数，0/1）
   与 `pending_bytes`（该记录已缓冲的原始字节数）。`lag_bytes` 包含源未读、包装器已读入
   但尚未交给 Pipeline 的字节、以及 Pipeline 在途字节，三者不重复计数；源侧无法取得可信
@@ -190,7 +204,8 @@ stat -c '%a %U %h %F %n' ./out/sink.jsonl  # 使用 recorder 时
 - **sink 暂时失败不再退出**：`Retryable` / `Backoff` 在进程内退避重试，不设最大
   重试次数，不推进水位；退避从约 200ms 起逐次翻倍、封顶约 30s，`Backoff` 的
   `Hint` 大于 0 时按它等待；等待可被 SIGTERM / context 取消。不新增重试配置项。
-  未包装或无法分类的错误按 `Retryable` 处理，不会被当作永久失败写 DLQ。
+  发现不安全的输出路径或 recorder 修复失败时，进程停止，不重试、不写 DLQ、不确认该批。
+  其余无法分类的投递错误按 `Retryable` 处理。
 - **永久失败按记录隔离**：sink 能指出一条永久失败记录（`RecordError`，索引相对
   本次传入切片）时只把该条写 DLQ；没有可靠索引、索引越界或一次有多条永久失败时，
   改为逐条发送来定位。批内其余正常记录必须继续送达，不能因一条毒记录把整批写
@@ -224,22 +239,22 @@ stat -c '%a %U %h %F %n' ./out/sink.jsonl  # 使用 recorder 时
   的 in-flight 字节继续计入 `lag_bytes`。
 - **退出码**：`0` 正常退出 / SIGTERM 完成有界清理 / context 取消；`1` 配置、状态、
   超长行、交接文件丢失、DLQ 写/fsync 等无法继续的错误；`2` 保留语义位，当前版本
-  不再产生（sink 的 Retryable/Backoff 不退出）；`3` 启动时源路径不存在。
+  不再产生（sink 的 Retryable/Backoff 不退出）；`3` 启动时源路径缺失且没有可恢复的文件。
 - **多进程与 DLQ 文件**：同一状态目录由进程锁保护。改变实例名会产生新流和新 DLQ 文件。
-- **权限与外部修改边界**：运行中外部删除、替换或截断 DLQ 文件
-  会在检查点被发现并导致停止，但不属于支持范围；检查与 ack 之间仍有并发竞态，
+- **权限与外部修改边界**：不支持运行中从外部删除、替换或截断 DLQ 文件。
+  检查发现异常时停止。检查与确认之间仍可能发生变化，
   运维应在进程停止后清理 DLQ 文件。
 
 ### 轮转与崩溃保证的边界
 
 - **轮转交接**：已发现文件的身份写入 `<state_dir>/handoff/<hash>.json` 并 fsync 后，
-  才允许 pin/切换；当前文件也会记账。只要文件仍在源路径所在目录树中（包括被改名），
-  即使进程在发现后、读完前被 `kill -9`，重启后仍会按发现顺序找回，不跳过。
+  才允许 pin/切换；当前文件也会记账。重启时，已登记的文件须仍可在源目录树内定位、通过身份和权限检查且内容可重放。
+  满足这些条件时，按登记顺序恢复。
 - **明确不保证**：agent 停机期间外部进程删除或压缩已轮转文件；文件出现后在 agent
   打开并写入交接日志之前就被改名/删除；文件被移出源路径所在目录树；文件被就地
   截断/改写导致身份或前缀不匹配；文件被 unlink 后进程重启（旧进程的 fd 无法跨进程
-  存活）。这些情况下系统必须告警或失败关闭，不能伪装成已读到文件末尾。
-- **交接日志损坏**、CRC/版本不匹配，或 cursor/日志要求的待读文件无法定位时，进程以
+  存活）。从未被发现的文件可能无法检测。已登记的后继文件无法定位时停止恢复。
+- **交接日志损坏**、CRC/版本不匹配，或已登记的后继文件无法定位时，进程以
   退出码 1 失败关闭，不忽略日志、不重建列表、不跳过该条目去读更晚的文件。
 - **drain 窗口**：rename 轮转后旧 fd 只保留到 `drain_window_ms`（默认 600ms）的静默
   窗口。每次观测到字节增长都重新计时。半行持续增长也会延后切换，没有强制时限。停止增长的残行不会跨文件拼接，窗口外的写入不在保证范围内。
@@ -295,16 +310,17 @@ internal/
   durable/             目录 fsync 等持久化小工具
   pipeline/            编排：记录批次 → deliver（重试/隔离/DLQ）→ ack
   version/             版本常量
-docs/                  需求文档 + 架构文档
+docs/                  需求、架构与部署说明
+packaging/             systemd unit、安装脚本、打包和容器测试
 tools/chaos/           混沌测试工装（Python）
 ```
 
-依赖方向是单向的，`record` / `frame` / `config` / `durable` / `version` 是不依赖其他
-内部包的叶子包。`sink` 不依赖 `source` / `state`；`source` 不依赖 `sink` / `state`；
+依赖方向是单向的，`record` / `frame` / `durable` / `version` 是不依赖其他
+内部包的叶子包。`config` 依赖 `durable` 校验路径和链接数。`sink` 不依赖 `source` / `state`；`source` 不依赖 `sink` / `state`；
 `state` 依赖 `source`（`Cursor`）、`record`、`durable` 和 `version`；编排逻辑集中在
 `pipeline`，`cmd/logagent` 只负责装配。`source/multiline` 依赖 `source`、`record` 和
 `durable`，不认识 sink、重试或 DLQ。
-加一个新 source 或新 sink 不需要改内核。
+新增源或输出时须复核游标恢复、确认边界和重试语义。
 
 ---
 
@@ -322,6 +338,5 @@ tools/chaos/           混沌测试工装（Python）
 
 目标：Linux（systemd 系），x86_64 / arm64，内核 ≥ 4.18。
 
-开发可以在 Windows / macOS 上做：平台相关代码被隔离在
-`internal/source/logfile/stat_linux.go`，并带 `!linux` 降级实现。
-混沌测试需要 Linux（用到 `SIGKILL` 与 POSIX 文件语义），建议用 WSL 或容器。
+Windows 和 macOS 可用于开发。文件身份、目录安全、锁和信号处理含平台专用实现，
+非 Linux 平台不支持安全持久化。完整测试和混沌测试需在 Linux 上执行，可使用具备相应文件系统和信号语义的虚拟机或容器。

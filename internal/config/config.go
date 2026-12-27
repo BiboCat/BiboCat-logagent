@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"logagent/internal/durable"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -135,24 +136,8 @@ func Load(path string) (*Config, error) {
 	// 在这里挡一下比让人去查十六进制便宜得多。
 	b = bytes.TrimPrefix(b, []byte{0xEF, 0xBB, 0xBF})
 
-	var raw struct {
-		Drain   json.RawMessage `json:"drain_window_ms"`
-		Sources []struct {
-			Multiline struct {
-				Timeout json.RawMessage `json:"timeout_ms"`
-			} `json:"multiline"`
-		} `json:"sources"`
-	}
-	if e := json.Unmarshal(b, &raw); e != nil {
+	if e := rejectNulls(b); e != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalid, e)
-	}
-	if string(raw.Drain) == "null" {
-		return nil, fmt.Errorf("%w: null drain_window_ms", ErrInvalid)
-	}
-	for _, s := range raw.Sources {
-		if string(s.Multiline.Timeout) == "null" {
-			return nil, fmt.Errorf("%w: null timeout_ms", ErrInvalid)
-		}
 	}
 	cfg := Default()
 	dec := json.NewDecoder(bytes.NewReader(b))
@@ -240,7 +225,15 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("%w: drain_window_ms must be >= 0 and <= 9223372036854", ErrInvalid)
 	}
 
-	return c.CheckSource(c.Sources[0].Path, nil)
+	if err := c.CheckSource(c.Sources[0].Path, nil); err != nil {
+		return err
+	}
+	if c.Sink.Type == "file" {
+		if e := durable.CheckOutput(c.Sink.Dir); e != nil {
+			return fmt.Errorf("%w: %w", ErrInvalid, e)
+		}
+	}
+	return nil
 }
 
 const maxMillis = 9223372036854
@@ -291,6 +284,9 @@ func (c *Config) CheckSource(path string, fi os.FileInfo) error {
 		}
 	}
 	if c.Sink.Type == "file" {
+		if fi != nil && durable.MultipleLinks(fi) {
+			return fmt.Errorf("%w: source %s has multiple hard links", ErrInvalid, path)
+		}
 		p := canonical(path)
 		dir := filepath.Dir(p)
 		base := filepath.Base(p)
@@ -299,4 +295,46 @@ func (c *Config) CheckSource(path string, fi os.FileInfo) error {
 		}
 	}
 	return nil
+}
+
+// Token preserves duplicate keys that would disappear in a map.
+func rejectNulls(b []byte) error {
+	d := json.NewDecoder(bytes.NewReader(b))
+	d.UseNumber()
+	var visit func(string, bool, int) error
+	visit = func(path string, nullable bool, depth int) error {
+		if depth > 16 {
+			return fmt.Errorf("%s: invalid nesting", path)
+		}
+		tok, err := d.Token()
+		if err != nil {
+			return err
+		}
+		switch tok {
+		case nil:
+			if !nullable {
+				return fmt.Errorf("%s: null", path)
+			}
+		case json.Delim('{'), json.Delim('['):
+			for i := 0; d.More(); i++ {
+				child := fmt.Sprintf("%s[%d]", path, i)
+				allow := false
+				if tok == json.Delim('{') {
+					key, err := d.Token()
+					if err != nil {
+						return err
+					}
+					name := key.(string)
+					child = path + "." + name
+					allow = strings.EqualFold(name, "multiline") && depth == 2 && strings.HasPrefix(strings.ToLower(path), "$.sources[")
+				}
+				if err := visit(child, allow, depth+1); err != nil {
+					return err
+				}
+			}
+			_, err = d.Token()
+		}
+		return err
+	}
+	return visit("$", false, 0)
 }

@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""混沌测试编排器：起 agent、灌日志、随机 kill -9、重启、最后校验。
+"""混沌测试编排器：起 agent、灌日志、按预设间隔 kill -9、重启、最后校验。
 
-这就是 docs/requirements.md 里 AC-1 / AC-2 的自动化版本：
-
-    在随机 kill -9 的干扰下，sink 中按幂等键去重后，
-    序号集合必须【恰好】等于 1..N。
+本工装覆盖 docs/requirements.md 中 AC-1、AC-2 的部分要求。
+校验 1..N 中每个序号至少出现一次、同一序号的位置键稳定且不同序号的键不冲突。
+重复投递不判失败，范围外序号仅提示。
 
 用法：
     python run.py --binary ../../bin/logagent
@@ -65,7 +64,7 @@ def main() -> int:
     ap.add_argument("--binary", required=True, help="已编译的 logagent 可执行文件")
     ap.add_argument("--count", type=int, default=20000, help="生成的日志条数 N")
     ap.add_argument("--rate", type=int, default=2000, help="每秒写入行数")
-    ap.add_argument("--kills", type=int, default=8, help="随机 kill -9 次数")
+    ap.add_argument("--kills", type=int, default=8, help="按预设间隔执行 kill -9 的次数上限")
     ap.add_argument("--rotate-every", type=float, default=0.0,
                     help="每 N 秒 rename 轮转一次（0 关闭）；配合 --rate/--count 控制持续时长")
     ap.add_argument("--sigusr1-every", type=float, default=0.0,
@@ -115,7 +114,7 @@ def main() -> int:
         else:
             print("警告：agent 未在 5 秒内就绪，跳过扰动", file=sys.stderr)
 
-    # 随机杀进程。注意：kill -9 是刻意选的——它不给 agent 任何
+    # 按预设间隔杀进程。注意：kill -9 是刻意选的——它不给 agent 任何
     # 清理机会，能真正考验"进度只在 sink 确认后推进"这条不变量。
     for i in range(args.kills):
         time.sleep(0.4 + 0.25 * (i % 8))

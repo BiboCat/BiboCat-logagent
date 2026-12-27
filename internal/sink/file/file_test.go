@@ -15,7 +15,7 @@ import (
 )
 
 func TestWriteIsIdempotentAndAtomic(t *testing.T) {
-	dir := t.TempDir()
+	dir := privateDir(t)
 	s, err := New(dir)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -59,7 +59,7 @@ func TestWriteIsIdempotentAndAtomic(t *testing.T) {
 }
 
 func TestWriteInvalidUTF8PreservesBytes(t *testing.T) {
-	dir := t.TempDir()
+	dir := privateDir(t)
 	s, err := New(dir)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -104,7 +104,7 @@ func TestWriteInvalidUTF8PreservesBytes(t *testing.T) {
 }
 
 func TestWriteHonorsCanceledContext(t *testing.T) {
-	s, err := New(t.TempDir())
+	s, err := New(privateDir(t))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -161,4 +161,12 @@ func tempFiles(t *testing.T, root string) []string {
 		t.Fatalf("WalkDir: %v", err)
 	}
 	return out
+}
+func privateDir(t *testing.T) string {
+	t.Helper()
+	d := t.TempDir()
+	if err := os.Chmod(d, 0700); err != nil {
+		t.Fatal(err)
+	}
+	return d
 }

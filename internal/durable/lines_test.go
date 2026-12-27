@@ -57,7 +57,7 @@ func TestScanFailures(t *testing.T) {
 				t.Fatal(e)
 			}
 			file.Seek(0, io.SeekStart)
-			e = ScanLines(&failedFile{file, tc.op, tc.n}, true, func([]byte) error { return nil })
+			e = ScanLines(&failedFile{file, tc.op, tc.n}, true, func([]byte, *io.SectionReader) error { return nil })
 			if tc.op != "" && !errors.Is(e, syscall.EIO) || tc.op == "" && e != nil {
 				t.Fatal(e)
 			}
@@ -86,7 +86,7 @@ func TestRefuseReplacementBeforeTruncate(t *testing.T) {
 	}
 	f.Seek(0, io.SeekStart)
 	old := filepath.Join(d, "old")
-	e = ScanLines(f, true, func([]byte) error {
+	e = ScanLines(f, true, func([]byte, *io.SectionReader) error {
 		if e := os.Rename(f.Name(), old); e != nil {
 			t.Fatal(e)
 		}

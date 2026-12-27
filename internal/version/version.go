@@ -5,8 +5,8 @@ package version
 
 // Version 是程序版本。发布时用 -ldflags 注入：
 //
-//	go build -ldflags "-X logagent/internal/version.Version=0.2.3"
-var Version = "0.2.3"
+//	go build -ldflags "-X logagent/internal/version.Version=0.2.4"
+var Version = "0.2.4"
 
 // SchemaVersion 是状态文件的格式版本。
 //

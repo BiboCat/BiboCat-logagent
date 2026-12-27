@@ -48,7 +48,7 @@ func syncDir(dir string, sync func(*os.File) error) error {
 //
 // 只 fsync 最终目录是不够的：如果 a 和 a/b 都是这次新建的，掉电后
 // "a" 这个目录项本身可能消失，a/b 里的文件也就一起不可达。因此从
-// 最浅的新建层开始，逐级清空“新建目录”和“它的父目录”的目录项。
+// 最浅的新建层开始，逐级同步新建目录及其父目录，使新增目录项持久化。
 //
 // created 表示本次是否创建了至少一级目录。
 func EnsureDir(dir string, perm os.FileMode) (created bool, err error) {

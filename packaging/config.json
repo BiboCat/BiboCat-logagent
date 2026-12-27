@@ -1,0 +1,11 @@
+{
+  "instance_id": "logagent-local",
+  "state_dir": "/var/lib/logagent",
+  "sources": [
+    { "path": "/var/log/logagent/input.log" }
+  ],
+  "sink": {
+    "type": "file",
+    "dir": "/var/lib/logagent/out"
+  }
+}

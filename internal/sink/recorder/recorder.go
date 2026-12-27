@@ -104,7 +104,7 @@ func (s *Sink) Write(ctx context.Context, batch []record.Record) error {
 	}
 	if !s.ready {
 		if err := s.recover(); err != nil {
-			return &sink.SinkError{Op: "recorder repair", Failure: sink.Retryable, Err: err}
+			return fmt.Errorf("%w: recorder repair: %w", sink.ErrUnsafeOutput, err)
 		}
 	}
 	for _, r := range batch {
@@ -144,7 +144,45 @@ func (s *Sink) Close(ctx context.Context) error {
 	return err
 }
 
-func checkLine(b []byte) error {
+func checkLine(b []byte, line *io.SectionReader) error {
+	if b == nil {
+		small, fields, e := durable.CompactLine(line, &sink.WireRecord{}, "data", "stream", "data_b64")
+		if e != nil {
+			return e
+		}
+		b = small
+		var block [4]byte
+		var decoded [3]byte
+		n := 0
+		ended := false
+		e = fields["data_b64"].ReadChunks(func(s string) error {
+			for i := 0; i < len(s); i++ {
+				c := s[i]
+				if c == '\r' || c == '\n' {
+					continue
+				}
+				if ended {
+					return errors.New("invalid data_b64 after padding")
+				}
+				block[n] = c
+				n++
+				if n == 4 {
+					if _, e := base64.StdEncoding.Decode(decoded[:], block[:]); e != nil {
+						return e
+					}
+					ended = block[3] == '='
+					n = 0
+				}
+			}
+			return nil
+		})
+		if e != nil {
+			return e
+		}
+		if n != 0 {
+			return errors.New("incomplete data_b64")
+		}
+	}
 	var r sink.WireRecord
 	if e := json.Unmarshal(b, &r); e != nil {
 		return e

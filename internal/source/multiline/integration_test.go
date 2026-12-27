@@ -14,7 +14,7 @@ import (
 	"logagent/internal/source/logfile"
 )
 
-// TestTimeoutBoundarySurvivesHeadGrowth 覆盖 M-25：文件不足 64 字节时
+// TestTimeoutBoundarySurvivesHeadGrowth 验证：文件不足 64 字节时
 // 保存的稳定边界，在 head 指纹扩展到 64 字节后重启仍能精确命中。
 func TestTimeoutBoundarySurvivesHeadGrowth(t *testing.T) {
 	dir := t.TempDir()
@@ -108,7 +108,7 @@ func appendFile(path, content string) error {
 	return err
 }
 
-// TestRotationFinalizesOpenRecordBeforeReset 覆盖 M-14 的核心顺序：
+// TestRotationFinalizesOpenRecordBeforeReset 验证轮转时的交付顺序：
 // 打开多行记录时 rename 轮转，旧 epoch 未闭合记录必须先作为完整记录返回，
 // 下一次调用再返回 ErrReset；不写超时边界。
 func TestRotationFinalizesOpenRecordBeforeReset(t *testing.T) {

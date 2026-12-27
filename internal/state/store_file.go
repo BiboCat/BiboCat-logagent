@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"io"
 	"maps"
+	"strings"
 
 	"os"
 	"path/filepath"
@@ -124,7 +126,15 @@ func (s *FileStore) scan(repair bool) (map[record.StreamID]Position, error) {
 	}
 	defer f.Close()
 
-	err = s.tail.Inspect(f, func(line []byte) error {
+	err = s.tail.Inspect(f, func(line []byte, section *io.SectionReader) error {
+		if line == nil {
+			pos, e := decodeLargePosition(section)
+			if e != nil {
+				return e
+			}
+			out[pos.Stream] = pos
+			return nil
+		}
 		var header struct {
 			V *int `json:"v"`
 		}
@@ -264,4 +274,63 @@ func (s *FileStore) Close() error {
 	err := s.f.Close()
 	s.f = nil
 	return err
+}
+func decodeLargePosition(line *io.SectionReader) (Position, error) {
+	b, fields, e := durable.CompactLine(line, &wirePosition{}, "stream", "cursor")
+	if e != nil {
+		return Position{}, e
+	}
+	var w wirePosition
+	if e = json.Unmarshal(b, &w); e != nil {
+		return Position{}, e
+	}
+	if w.V != version.SchemaVersion {
+		return Position{}, fmt.Errorf("unsupported schema version %d", w.V)
+	}
+	want := w.CRC
+	w.CRC = ""
+	// Reuse the canonical encoder for metadata and splice escaped chunks into the two empty strings.
+	skeleton, e := json.Marshal(w)
+	if e != nil {
+		return Position{}, e
+	}
+	h := crc32.New(castagnoli)
+	lengths := map[string]int{}
+	for _, key := range []string{"stream", "cursor"} {
+		marker := "\"" + key + "\":\""
+		i := bytes.Index(skeleton, []byte(marker))
+		if i < 0 {
+			return Position{}, errors.New("invalid CRC template")
+		}
+		i += len(marker)
+		h.Write(skeleton[:i])
+		skeleton = skeleton[i:]
+		e = fields[key].ReadChunks(func(s string) error {
+			lengths[key] += len(s)
+			b, e := json.Marshal(s)
+			if e != nil {
+				return e
+			}
+			h.Write(b[1 : len(b)-1])
+			return nil
+		})
+		if e != nil {
+			return Position{}, e
+		}
+	}
+	h.Write(skeleton)
+	if fmt.Sprintf("%08x", h.Sum32()) != want {
+		return Position{}, errors.New("invalid state or CRC")
+	}
+	// Only the validated result is retained by the tracker.
+	var result [2]string
+	for i, key := range []string{"stream", "cursor"} {
+		var v strings.Builder
+		v.Grow(lengths[key])
+		if e = fields[key].ReadChunks(func(s string) error { v.WriteString(s); return nil }); e != nil {
+			return Position{}, e
+		}
+		result[i] = v.String()
+	}
+	return Position{Stream: record.StreamID(result[0]), Cursor: source.Cursor(result[1]), Epoch: w.Epoch, Offset: w.Offset, Updated: w.Updated}, nil
 }

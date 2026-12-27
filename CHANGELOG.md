@@ -4,6 +4,36 @@
 
 ---
 
+## [0.2.4] - 2026-12-26
+
+### Added
+
+- 提供 systemd 服务、Ubuntu amd64 的 deb 包和 Linux amd64、arm64 的 tar.gz 包。
+  使用独立 logagent 账号，安装后手动启用，卸载保留配置和业务数据。详见[部署说明](docs/deployment.md)。
+
+### Changed
+
+- file 输出根和分片目录要求运行用户所有且权限为 `0700`，输出文件要求 `0600`、单链接。
+  file 模式拒绝多硬链接源。stdout 和 recorder 保留原有输入策略。
+- 配置中只有 `sources[i].multiline` 允许显式指定 null，含义为关闭多行。
+
+### Fixed
+
+- 修复标准错误管道写满后停机看门狗无法退出的问题。5 秒预算覆盖最终错误日志。
+- 修复 file 分片可被符号链接重定向、换名硬链接可绕过输入检查的问题。
+- 修复 state 和 recorder 扫描无换行残尾时内存随尾部长度增长的问题。
+  完整长行分块校验，进程内 recorder 修复失败时停止投递。
+- 修复 Windows 测试路径的 JSON 转义及测试忽略存储初始化错误的问题。
+
+### Upgrade notes
+
+- `state.log` schema 仍为 1。保留实例名、源路径和完整状态目录。
+  升级前按 [README](README.md) 核对配置、属主、目录权限及链接数。
+
+### Known limitations
+
+- 深度回退进度可能复用幂等键或改变多行切分。不要单独清空或回滚 `state.log`。
+
 ## [0.2.3] - 2026-12-25
 
 ### Changed

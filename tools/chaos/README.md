@@ -1,6 +1,8 @@
 # 混沌测试工装
 
-这套脚本的作用是：把「不丢不重」这个需求变成**机器可判定**的断言。
+脚本检查预期序号是否全部到达、同一序号的位置键是否稳定，以及不同序号是否共用一个位置键。
+允许重复投递，范围外序号仅作提示。默认生成 20 000 条日志，最多强杀 8 次，按预设间隔执行。
+这些检查覆盖 [AC-1、AC-2](../../docs/requirements.md) 的部分要求，不能单独证明 Exact sink 已消除重复。
 
 ## 三个脚本
 
@@ -8,7 +10,7 @@
 | ---------- | ----------------------------------------- |
 | `gen.py`   | 生成带唯一序号的日志行                               |
 | `check.py` | 校验 sink 输出：不丢、键稳定、键不碰撞                    |
-| `run.py`   | 编排：起 agent → 灌日志 → 随机 `kill -9` → 重启 → 校验 |
+| `run.py`   | 编排：起 agent → 灌日志 → 按预设间隔 `kill -9` → 重启 → 校验 |
 
 ## 快速开始
 
@@ -29,15 +31,15 @@ python3 tools/chaos/check.py --sink /path/to/sink.jsonl --count 20000
 
 ## 本工装尚未覆盖的故障注入
 
-`run.py` 支持随机 `kill -9`、按间隔 rename 轮转（`--rotate-every`）和
+`run.py` 支持按预设间隔 `kill -9`、按间隔 rename 轮转（`--rotate-every`）和
 SIGUSR1 风暴（`--sigusr1-every`）；结束时会发送 SIGTERM。它只做源端与
 真实二进制的混沌，不注入 sink 故障。
 
 v0.2.1 的投递端行为由 `internal/pipeline` 的 Go 集成测试和子进程崩溃测试
 覆盖，不由本 Python 工装覆盖：
 
-- AC-8：永久失败记录写 DLQ、不堵流——`TestD05`～`TestD14` 与 H11/H12；
-- AC-9：sink 持续 503 60 秒后自动追平——`TestD01`、`TestD03`（注入等待函数）。
+- AC-8：永久失败记录写 DLQ、不堵流——`TestD05`～`TestD09`、`TestD13`、`TestD14` 和 `TestH11CrashAfterDLQFsyncBeforeAck`；
+- AC-9：`TestD01` 注入等待函数，模拟累计退避至少 60 秒后恢复并确认原批次；`TestD03` 验证持续失败时重试至取消。两者均未测量持续写入时的追赶过程。
 
 其余需求文档 AC-3 到 AC-14 中，本工装尚未覆盖：
 

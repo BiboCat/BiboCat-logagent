@@ -38,12 +38,11 @@ import (
 const shutdownTimeout = 5 * time.Second
 
 // 看门狗超时后的退出码。要求只是非零；和永久错误共用 1，
-// 具体原因由超时前写到 stderr 的那一行说明。
+// 超时退出不得依赖任何诊断通道。
 const exitCodeShutdownTimeout = 1
 
 func main() {
 	if err := run(); err != nil {
-		slog.Error("exiting with error", "err", err)
 		os.Exit(exitCode(err))
 	}
 }
@@ -80,7 +79,15 @@ func exitCode(err error) int {
 	return 1
 }
 
-func run() error {
+func run() (result error) {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	defer startShutdownWatchdog(ctx, shutdownTimeout)()
+	defer func() {
+		if result != nil {
+			slog.Error("exiting with error", "err", result)
+		}
+	}()
 	// SIGUSR1 在启动阶段也要先注册：运维可能在进程刚起来时就发信号，
 	// 如果等到 pipeline 装好才 Notify，默认动作会直接把进程终止。
 	// channel 缓冲 1，早期到达的信号会在 snapshotLoop 启动后被消费一次。
@@ -121,13 +128,6 @@ func run() error {
 
 	// 自身日志一律写 stderr → 交给 journald。
 	// 绝不写到被自己采集的文件里，否则一个解析错误会自激成日志风暴。
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	// 看门狗必须在装配依赖之前就启动：信号可能在启动阶段到达，
-	// 而“5 秒总预算”要覆盖整个进程，不只是 p.Run。
-	stopWatchdog := startShutdownWatchdog(ctx, shutdownTimeout)
-	defer stopWatchdog()
 
 	lock, err := durable.Lock(cfg.StateDir)
 	if err != nil {
@@ -342,11 +342,6 @@ func startShutdownWatchdog(ctx context.Context, timeout time.Duration) func() {
 		defer timer.Stop()
 		select {
 		case <-timer.C:
-			// 不使用 slog：日志 handler 可能正被业务 goroutine 持有，
-			// 或者 stderr 的写入本身被上游卡住。这里只做一次短写并退出。
-			fmt.Fprintf(os.Stderr,
-				"logagent: shutdown timed out after %s; forcing exit with code %d\n",
-				timeout, exitCodeShutdownTimeout)
 			os.Exit(exitCodeShutdownTimeout)
 		case <-done:
 		}

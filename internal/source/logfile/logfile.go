@@ -723,6 +723,15 @@ func (s *Source) checkLocked() error {
 // 是否变短。NextLines 读后确认时传入“即将提交的 offset”，避免延迟提交
 // 让截断检测漏掉本批次末尾被截掉的情况。
 func (s *Source) checkLockedAt(off int64) error {
+	if s.f != nil && s.checkSource != nil {
+		fi, e := s.f.Stat()
+		if e != nil {
+			return e
+		}
+		if e = s.checkSource(s.f.Name(), fi); e != nil {
+			return e
+		}
+	}
 	snap, err := s.openSnapshot(s.path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {

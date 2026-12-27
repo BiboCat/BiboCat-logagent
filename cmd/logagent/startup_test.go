@@ -102,8 +102,8 @@ func writeMultilineAgentConfig(t *testing.T, stateDir, logPath string, multiline
 	if multiline != "" {
 		multilineField = `,"multiline":` + multiline
 	}
-	cfg := `{"instance_id":"web-01","state_dir":"` + stateDir +
-		`","sources":[{"path":"` + logPath + `"` + multilineField +
+	cfg := `{"instance_id":"web-01","state_dir":"` + filepath.ToSlash(stateDir) +
+		`","sources":[{"path":"` + filepath.ToSlash(logPath) + `"` + multilineField +
 		`}],"sink":{"type":"stdout"}}`
 	path := filepath.Join(t.TempDir(), "config.json")
 	if err := os.WriteFile(path, []byte(cfg), 0o600); err != nil {
@@ -192,14 +192,17 @@ func TestCheckDoesNotCreateStateOrMultilineDir(t *testing.T) {
 func TestMultilineRunGroupsRecordsAndPersistsTimeoutBoundary(t *testing.T) {
 	dir := t.TempDir()
 	stateDir := filepath.Join(dir, "state")
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
 	sinkDir := filepath.Join(dir, "sink")
 	logPath := filepath.Join(dir, "app.log")
 	if err := os.WriteFile(logPath, []byte("S1\n cont\nS2\n tail\n"), 0o600); err != nil {
 		t.Fatalf("WriteFile log: %v", err)
 	}
 	cfgPath := filepath.Join(t.TempDir(), "config.json")
-	cfg := `{"instance_id":"web-01","state_dir":"` + stateDir +
-		`","sources":[{"path":"` + logPath + `","multiline":{"start_pattern":"^S","timeout_ms":50}}],"sink":{"type":"file","dir":"` + sinkDir + `"}}`
+	cfg := `{"instance_id":"web-01","state_dir":"` + filepath.ToSlash(stateDir) +
+		`","sources":[{"path":"` + filepath.ToSlash(logPath) + `","multiline":{"start_pattern":"^S","timeout_ms":50}}],"sink":{"type":"file","dir":"` + filepath.ToSlash(sinkDir) + `"}}`
 	if err := os.WriteFile(cfgPath, []byte(cfg), 0o600); err != nil {
 		t.Fatalf("WriteFile config: %v", err)
 	}
