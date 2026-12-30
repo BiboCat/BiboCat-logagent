@@ -24,7 +24,7 @@ def until(condition, timeout=12):
 with tempfile.TemporaryDirectory(prefix="logagent-test-") as tmp:
     root = Path(tmp)
     name = root.name + ".service"
-    subprocess.run(["dpkg-deb", "-x", "dist/logagent_0.2.4_amd64.deb", tmp], check=True)
+    subprocess.run(["dpkg-deb", "-x", "dist/logagent_0.2.5_amd64.deb", tmp], check=True)
     service = (root / "lib/systemd/system/logagent.service").read_text()
     # System-only identity and namespace controls are tested separately from restart policy.
     omit = ("User=", "Group=", "ProtectHome=", "ProtectSystem=", "ReadWritePaths=",

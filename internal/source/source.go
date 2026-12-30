@@ -191,3 +191,8 @@ type Source interface {
 	// Close 释放资源（文件描述符、inotify watch 等）。
 	Close() error
 }
+
+// StartBinder enriches a zero-offset cursor using the first emitted record.
+type StartBinder interface {
+	BindStart(from, end Cursor) (Cursor, error)
+}

@@ -231,6 +231,18 @@ func (p *Pipeline) Run(ctx context.Context) error {
 		}
 		next := entries[len(entries)-1].End
 
+		if binder, ok := p.src.(source.StartBinder); ok && offset == 0 {
+			bound, err := binder.BindStart(from, entries[0].End)
+			if err != nil {
+				return fmt.Errorf("pipeline: bind start: %w", err)
+			}
+			if bound != from {
+				if err := p.st.BindStart(stream, epoch, from, bound); err != nil {
+					return err
+				}
+				from = bound
+			}
+		}
 		p.addRecords(len(batch))
 		p.addBytes(width)
 		// 从 NextRecords 返回起，这批记录就已经离开包装器、但还没有被

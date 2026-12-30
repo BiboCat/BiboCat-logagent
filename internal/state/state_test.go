@@ -211,3 +211,43 @@ func TestResetToPersistsNonEmptyStartCursor(t *testing.T) {
 		t.Fatalf("ResetTo 后 Acknowledge 位置错误：%+v", p)
 	}
 }
+
+type failedBindStore struct{ *memStore }
+
+func (failedBindStore) Append(Position) error { return errors.New("injected sync failure") }
+
+func TestBindStartFailureAndAck(t *testing.T) {
+	m := newMemStore()
+	m.pos["s"] = Position{Stream: "s", Epoch: 1, Cursor: "empty"}
+	tr, err := New(failedBindStore{m})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tr.BindStart("s", 1, "empty", "bound") == nil {
+		t.Fatal("ignored persistence error")
+	}
+	if p, _ := tr.Position("s"); p.Cursor != "empty" || p.Offset != 0 {
+		t.Fatal(p)
+	}
+	tr, err = New(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.BindStart("s", 1, "empty", "bound"); err != nil {
+		t.Fatal(err)
+	}
+	if p := m.pos["s"]; p.Offset != 0 || p.Epoch != 1 || p.Cursor != "bound" {
+		t.Fatal(p)
+	}
+	b := Batch{Stream: "s", Epoch: 1, From: "empty", To: "end", Offset: 5}
+	if !errors.Is(tr.Acknowledge(context.Background(), b), ErrGap) {
+		t.Fatal("accepted stale cursor")
+	}
+	b.From = "bound"
+	if err := tr.Acknowledge(context.Background(), b); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(tr.BindStart("s", 1, "end", "bound"), ErrGap) {
+		t.Fatal("rebound acknowledged data")
+	}
+}

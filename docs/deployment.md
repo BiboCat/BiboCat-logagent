@@ -12,12 +12,12 @@ systemd、GNU coreutils、useradd 和 runuser。arm64 仅做交叉构建。不�
 安装脚本会检查已有账号、程序、服务文件及数据路径冲突。不会接管其他安装方式的账号或目录。
 
 ```sh
-sudo apt install ./logagent_0.2.4_amd64.deb
+sudo apt install ./logagent_0.2.5_amd64.deb
 ```
 
 ```sh
-tar xzf logagent-0.2.4-linux-amd64.tar.gz
-cd logagent-0.2.4-linux-amd64
+tar xzf logagent-0.2.5-linux-amd64.tar.gz
+cd logagent-0.2.5-linux-amd64
 sudo sh lifecycle.sh install
 ```
 
@@ -69,3 +69,10 @@ SIGTERM 触发程序 5 秒退出预算，systemd 等待 12 秒。未启用 sd_no
 deb 用 `sudo apt remove logagent`。tar 在原解包目录执行 `sudo sh lifecycle.sh remove`。
 保留配置、安装身份、账号和全部业务数据，包括 state.log、handoff、multiline、DLQ、输出及源。
 重新安装相同渠道后复核权限并手动启用。卸载不自动清理用户数据。
+
+## 从 v0.2.4 升级
+
+先用新程序和原运行账号执行 `--check`。实例名或默认主机名含 ASCII `@` 时须先规划改名，
+新名称产生新流，可能重采。不要替换源路径中的 `@`。保持整个状态目录与原输出。
+核查先前连续故障有无进度回退，旧版本未保存的身份和已覆盖的切点无法追补。
+轮转文件应保留在源目录同设备、深度 8 以内。积压未知时核查后继路径和文件身份。

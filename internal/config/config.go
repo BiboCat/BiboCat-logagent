@@ -163,13 +163,18 @@ func Load(path string) (*Config, error) {
 
 // Validate 校验配置。错误信息必须能直接指向要改的字段，
 // 因为这是运维最先看到的东西。
-func (c *Config) Validate() error {
+func (c *Config) Validate() error { return c.validate(os.Hostname) }
+
+func (c *Config) validate(hostname func() (string, error)) error {
 	if c.InstanceID == "" {
-		host, err := os.Hostname()
+		host, err := hostname()
 		if err != nil || host == "" {
 			return fmt.Errorf("%w: instance_id is empty and hostname is unavailable; set instance_id explicitly", ErrInvalid)
 		}
 		c.InstanceID = host
+	}
+	if strings.Contains(c.InstanceID, "@") {
+		return fmt.Errorf("%w: instance_id must not contain @", ErrInvalid)
 	}
 
 	if c.StateDir == "" {

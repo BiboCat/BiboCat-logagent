@@ -29,7 +29,7 @@ def instrument(root):
         "source/multiline/boundary": [
             ("if err := durable.SyncDir(s.dir);", 'if os.Getenv("HOOK")=="DIRFAIL"{return fmt.Errorf("injected directory sync failure")};if err := durable.SyncDir(s.dir);')],
         "durable/lines": [
-            ("br := bufio.NewReader(f)", 'if os.Getenv("HOOK")=="EIO"{return fmt.Errorf("injected EIO")};br := bufio.NewReader(f)')]
+            ("br := bufio.NewReaderSize(f, scanBlock)", 'if os.Getenv("HOOK")=="EIO"{return fmt.Errorf("injected EIO")};br := bufio.NewReaderSize(f, scanBlock)')]
     }
     overlay = {}
     for name, changes in edits.items():

@@ -272,16 +272,17 @@ func resolveSearchRoot(path string) string {
 }
 
 type treeScanner struct {
-	rootDev    uint64
-	rootIDOK   bool
-	maxDepth   int
-	maxItems   int
-	visited    int
-	best       string
-	bestFile   *os.File
-	firstErr   error
-	incomplete error
-	match      func(path string, f *os.File) (bool, error)
+	rootDev      uint64
+	rootIDOK     bool
+	skippedDepth bool
+	maxDepth     int
+	maxItems     int
+	visited      int
+	best         string
+	bestFile     *os.File
+	firstErr     error
+	incomplete   error
+	match        func(path string, f *os.File) (bool, error)
 }
 
 func (sc *treeScanner) noteErr(format string, args ...any) {
@@ -346,7 +347,24 @@ func (sc *treeScanner) walk(dir string, depth int) {
 		}
 		sc.record(ok, p, f)
 	}
-	if depth >= sc.maxDepth || sc.incomplete != nil {
+	if depth >= sc.maxDepth {
+		for _, de := range entries {
+			if !de.IsDir() || de.Type()&fs.ModeSymlink != 0 {
+				continue
+			}
+			info, err := de.Info()
+			if err != nil {
+				continue
+			}
+			dev, _, ok := fileIdentity(info)
+			if !sc.rootIDOK || !ok || dev == sc.rootDev {
+				sc.skippedDepth = true
+				break
+			}
+		}
+		return
+	}
+	if sc.incomplete != nil {
 		return
 	}
 	// 再进入子目录。
@@ -392,7 +410,7 @@ func (sc *treeScanner) walk(dir string, depth int) {
 
 // scanTree 在 root 下按固定顺序扫描，匹配函数只拿路径和已打开的 fd。
 // 返回的 fd 由调用方负责关闭。
-func scanTree(root string, match func(path string, f *os.File) (bool, error)) (string, *os.File, bool, error) {
+func (s *Source) scanTree(root string, match func(path string, f *os.File) (bool, error)) (string, *os.File, bool, error) {
 	info, err := os.Stat(root)
 	if err != nil {
 		return "", nil, false, fmt.Errorf("search root %s: %w", root, err)
@@ -409,6 +427,9 @@ func scanTree(root string, match func(path string, f *os.File) (bool, error)) (s
 		match:    match,
 	}
 	sc.walk(root, 0)
+	if sc.skippedDepth {
+		s.warn("rotation search depth limit reached", "source", s.path, "root", root, "max_depth", searchMaxDepth, "found", sc.best != "")
+	}
 	if sc.best != "" {
 		return sc.best, sc.bestFile, true, nil
 	}

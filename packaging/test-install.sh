@@ -3,12 +3,12 @@
 set -eu
 test -f /.dockerenv
 cd /tmp
-tar xzf /artifacts/logagent-0.2.4-linux-amd64.tar.gz
-base=/tmp/logagent-0.2.4-linux-amd64
+tar xzf /artifacts/logagent-0.2.5-linux-amd64.tar.gz
+base=/tmp/logagent-0.2.5-linux-amd64
 channel=$1
 install_agent() {
     case "$channel" in
-        deb) dpkg -i /artifacts/logagent_0.2.4_amd64.deb ;;
+        deb) dpkg -i /artifacts/logagent_0.2.5_amd64.deb ;;
         tar) sh "$base/lifecycle.sh" install ;;
     esac
 }
@@ -88,7 +88,7 @@ for bad in null links mode; do
 done
 # Interrupt after unpack, before configuration / restart. Repeat to recover.
 if [ "$channel" = deb ]; then
-    dpkg --unpack /artifacts/logagent_0.2.4_amd64.deb
+    dpkg --unpack /artifacts/logagent_0.2.5_amd64.deb
     sha256sum -c /tmp/saved.sha
     dpkg --configure logagent
 else

@@ -23,7 +23,7 @@ const minimal = `{"instance_id":"web-01","state_dir":"/var/lib/logagent","source
 // 记事本、PowerShell 的 Set-Content、以及不少编辑器保存 JSON 时会写入 BOM，
 // 而 encoding/json 会报 "invalid character '\ufeff'"，且错误完全指不出原因。
 func TestLoadToleratesUTF8BOM(t *testing.T) {
-	withBOM := append([]byte{0xEF, 0xBB, 0xBF}, []byte(minimal)...)
+	withBOM := append([]byte{0xEF, 0xBB, 0xBF}, []byte(strings.Replace(minimal, "/var/lib/logagent", filepath.ToSlash(t.TempDir()), 1))...)
 
 	cfg, err := Load(writeTemp(t, withBOM))
 	if err != nil {
@@ -39,7 +39,7 @@ func TestLoadToleratesUTF8BOM(t *testing.T) {
 //
 // sink.type 是例外：它必须显式填写（见 TestLoadRequiresSinkType）。
 func TestLoadAppliesDefaults(t *testing.T) {
-	cfg, err := Load(writeTemp(t, []byte(minimal)))
+	cfg, err := Load(writeTemp(t, []byte(strings.Replace(minimal, "/var/lib/logagent", filepath.ToSlash(t.TempDir()), 1))))
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
@@ -183,7 +183,7 @@ func TestLoadMultilineDefaults(t *testing.T) {
 }
 
 func TestLoadSingleLineHasNilMultiline(t *testing.T) {
-	cfg, err := Load(writeTemp(t, []byte(minimal)))
+	cfg, err := Load(writeTemp(t, []byte(strings.Replace(minimal, "/var/lib/logagent", filepath.ToSlash(t.TempDir()), 1))))
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
@@ -239,5 +239,18 @@ func TestLoadRejectsInvalidMultiline(t *testing.T) {
 				t.Fatalf("应返回 ErrInvalid，实际 %v", err)
 			}
 		})
+	}
+}
+func TestEffectiveInstanceName(t *testing.T) {
+	for _, id := range []string{"web", "web@/logs", ""} {
+		c := Default()
+		c.InstanceID = id
+		c.StateDir = t.TempDir()
+		c.Sources = []SourceConfig{{Path: "/logs@/app"}}
+		c.Sink.Type = "stdout"
+		e := c.validate(func() (string, error) { return "bad@host", nil })
+		if id == "web" && e != nil || id != "web" && (e == nil || !strings.Contains(e.Error(), "instance_id")) {
+			t.Fatalf("%q: %v", id, e)
+		}
 	}
 }

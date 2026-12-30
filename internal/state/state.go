@@ -213,3 +213,22 @@ func (t *Tracker) Snapshot() map[record.StreamID]Position {
 func (t *Tracker) Close() error {
 	return t.store.Close()
 }
+
+// BindStart persists identity without acknowledging any bytes.
+func (t *Tracker) BindStart(stream record.StreamID, epoch uint64, from, bound source.Cursor) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	cur := t.pos[stream]
+	if cur.Epoch != epoch {
+		return ErrEpochMismatch
+	}
+	if bound == "" || cur.Offset != 0 || cur.Cursor != from {
+		return ErrGap
+	}
+	cur.Stream, cur.Cursor, cur.Updated = stream, bound, time.Now().UTC()
+	if err := t.store.Append(cur); err != nil {
+		return fmt.Errorf("state: bind start: %w", err)
+	}
+	t.pos[stream] = cur
+	return nil
+}

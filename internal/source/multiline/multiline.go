@@ -79,6 +79,7 @@ func WithClock(c Clock) Option {
 // Wrapper 把 LineSource 包装成 RecordSource。
 type Wrapper struct {
 	replay       bool
+	startupEnd   uint64
 	src          source.LineSource
 	stream       record.StreamID
 	pattern      *regexp.Regexp // nil = 单行模式
@@ -153,6 +154,7 @@ func (w *Wrapper) Resume(cursor source.Cursor) error {
 	w.pendingErr = nil
 	w.replay = false
 	w.boundaryKey = ""
+	w.startupEnd = 0
 	w.setBuffered(0)
 	w.setPending(0, 0)
 
@@ -174,6 +176,13 @@ func (w *Wrapper) Resume(cursor source.Cursor) error {
 	if e := w.src.Resume(cursor); e != nil {
 		return e
 	}
+	if snap, ok := w.src.(interface{ StartupEnd() (uint64, error) }); ok && w.pattern != nil {
+		end, e := snap.StartupEnd()
+		if e != nil {
+			return fmt.Errorf("multiline startup snapshot: %w", e)
+		}
+		w.startupEnd = end
+	}
 	if r, ok := w.src.(interface {
 		ReplayBoundary(source.PositionKey) (bool, error)
 	}); ok && w.boundaryKey != "" {
@@ -192,6 +201,7 @@ func (w *Wrapper) Resume(cursor source.Cursor) error {
 // Close 转发关闭并丢弃内存缓冲。缓冲不是 ack 水位。
 func (w *Wrapper) Close() error {
 	w.open = nil
+	w.startupEnd = 0
 	w.setBuffered(0)
 	w.setPending(0, 0)
 	return w.src.Close()
@@ -212,7 +222,7 @@ func (w *Wrapper) NextRecords(ctx context.Context) ([]source.RecordEntry, error)
 
 		// 包装器没有在运行时（例如 sink 投递阻塞）经过的时间也要在恢复
 		// 调用时补做：先超时收尾并返回，不先读取新行。
-		if !w.replay && w.pattern != nil && w.open != nil &&
+		if w.startupEnd == 0 && !w.replay && w.pattern != nil && w.open != nil &&
 			w.clock.Now().Sub(w.lastLineAt) >= w.timeout {
 			rec := w.closeOpen()
 			key := rec.EndKey
@@ -248,6 +258,10 @@ func (w *Wrapper) NextRecords(ctx context.Context) ([]source.RecordEntry, error)
 		}
 		w.addBuffered(total)
 
+		last := lines[len(lines)-1]
+		if last.Offset+uint64(last.Width) >= w.startupEnd {
+			w.startupEnd = 0
+		}
 		records, perr := w.processLines(lines)
 		w.setPendingFromOpen()
 		if perr != nil {
@@ -317,7 +331,7 @@ func (w *Wrapper) handleSourceError(err error) ([]source.RecordEntry, error) {
 
 // waitForLines 等待行源。存在未闭合记录时，用计时器取消等待来主动收尾。
 func (w *Wrapper) waitForLines(parent context.Context) ([]source.Line, bool, error) {
-	if w.replay || w.pattern == nil || w.open == nil {
+	if w.startupEnd != 0 || w.replay || w.pattern == nil || w.open == nil {
 		lines, err := w.src.NextLines(parent)
 		if err != nil {
 			if parent.Err() != nil {
@@ -518,6 +532,7 @@ func (w *Wrapper) StartEpoch(ctx context.Context) (source.Cursor, error) {
 		w.boundaryKey = ""
 	}
 	w.pendingErr = nil
+	w.startupEnd = 0
 	return es.StartEpoch(ctx)
 }
 
@@ -622,4 +637,11 @@ func (w *Wrapper) Inspect() (source.PositionKey, error) {
 		return "", nil
 	}
 	return keys[0], nil
+}
+
+func (w *Wrapper) BindStart(from, end source.Cursor) (source.Cursor, error) {
+	if b, ok := w.src.(source.StartBinder); ok {
+		return b.BindStart(from, end)
+	}
+	return from, nil
 }

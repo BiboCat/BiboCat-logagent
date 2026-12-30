@@ -5,7 +5,7 @@
 
 BINARY  := logagent
 BIN_DIR := bin
-VERSION ?= 0.2.4
+VERSION ?= 0.2.5
 LDFLAGS := -s -w -X logagent/internal/version.Version=$(VERSION)
 
 .PHONY: all build cross test test-race vet fmt fmt-check docs chaos chaos-rotate chaos-full check clean

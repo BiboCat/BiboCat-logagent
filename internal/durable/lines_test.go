@@ -101,3 +101,25 @@ func TestRefuseReplacementBeforeTruncate(t *testing.T) {
 		t.Fatal(e, string(a), string(b))
 	}
 }
+func TestSyncRecovery(t *testing.T) {
+	for _, raw := range []string{"", "a\n", "a\nb"} {
+		f, e := os.CreateTemp(t.TempDir(), "state")
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer f.Close()
+		if _, e = f.WriteString(raw); e != nil {
+			t.Fatal(e)
+		}
+		if _, e = f.Seek(0, 0); e != nil {
+			t.Fatal(e)
+		}
+		var tail Tail
+		if e = tail.Inspect(f, func([]byte, *io.SectionReader) error { return nil }); e != nil {
+			t.Fatal(e)
+		}
+		if e = tail.ApplyAndSync(&failedFile{File: f, fail: "sync"}); !errors.Is(e, syscall.EIO) {
+			t.Fatal(raw, e)
+		}
+	}
+}

@@ -95,7 +95,7 @@ func (s *FileStore) Load() (map[record.StreamID]Position, error) {
 		return nil, e
 	}
 	defer f.Close()
-	if e = s.tail.Apply(f); e != nil {
+	if e = s.tail.ApplyAndSync(f); e != nil {
 		return nil, fmt.Errorf("state %s: %w", s.path, e)
 	}
 	return out, nil
@@ -156,7 +156,7 @@ func (s *FileStore) scan(repair bool) (map[record.StreamID]Position, error) {
 	})
 	if err == nil {
 		if repair {
-			err = s.tail.Apply(f)
+			err = s.tail.ApplyAndSync(f)
 		} else {
 			s.inspected = maps.Clone(out)
 		}

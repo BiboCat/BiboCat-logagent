@@ -160,7 +160,7 @@ func (s *Source) locateEntryLocked(e handoffEntry, hint string, allowScan bool) 
 			}
 			return verifyEntryPrefix(e, f)
 		}
-		path, f, found, err := scanTree(root, match)
+		path, f, found, err := s.scanTree(root, match)
 		if err != nil {
 			return nil, false, err
 		}
@@ -224,7 +224,7 @@ func (s *Source) locateCursorLocked(pos cursorState, hint string) (*locatedFile,
 			}
 			return true, nil
 		}
-		path, f, found, err := scanTree(root, match)
+		path, f, found, err := s.scanTree(root, match)
 		if err != nil {
 			return nil, false, err
 		}
@@ -635,6 +635,7 @@ func (s *Source) StartEpoch(ctx context.Context) (source.Cursor, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.replayEnd = 0
+	s.startupEnd = 0
 
 	switch {
 	case s.switchPending && s.f != nil:

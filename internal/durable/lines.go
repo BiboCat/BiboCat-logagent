@@ -73,7 +73,12 @@ func (t *Tail) Inspect(f LineFile, check func([]byte, *io.SectionReader) error) 
 func unchanged(a, b os.FileInfo) bool {
 	return a != nil && os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
 }
-func (t Tail) Apply(f LineFile) error {
+func (t Tail) Apply(f LineFile) error { return t.apply(f, false) }
+
+// ApplyAndSync 在发布恢复进度前同步完整末行。残尾截断只同步一次。
+func (t Tail) ApplyAndSync(f LineFile) error { return t.apply(f, true) }
+
+func (t Tail) apply(f LineFile, syncClean bool) error {
 	fi, e := f.Stat()
 	if e != nil {
 		return fmt.Errorf("stat: %w", e)
@@ -87,6 +92,11 @@ func (t Tail) Apply(f LineFile) error {
 		}
 	}
 	if t.good == fi.Size() {
+		if syncClean {
+			if err := f.Sync(); err != nil {
+				return fmt.Errorf("sync recovered state: %w", err)
+			}
+		}
 		return nil
 	}
 	if e = f.Truncate(t.good); e != nil {

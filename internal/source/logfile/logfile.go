@@ -224,10 +224,11 @@ type Source struct {
 	// idlePolls 是 rotated/gone 状态下“没有读到新字节”的连续检查次数；
 	// idleSince 记录这段静默开始的时间。inotify 会让检查频率远高于轮询
 	// 间隔，因此切换必须按真实静默时长判断，不能按检查次数判断。
-	replayEnd int64
-	idleSize  int64
-	idlePolls int
-	idleSince time.Time
+	replayEnd  int64
+	startupEnd int64
+	idleSize   int64
+	idlePolls  int
+	idleSince  time.Time
 
 	// switchPending 表示排空旧 fd 后已经把 cur 切到某个 pinned 文件。
 	// 上层收到 ErrReset 并调用 Resume("") 时，必须采用这个 fd，而不是
@@ -339,6 +340,7 @@ func (s *Source) Resume(cursor source.Cursor) error {
 	defer s.mu.Unlock()
 
 	s.replayEnd = 0
+	s.startupEnd = 0
 	if err := s.ensureJournalLoadedLocked(); err != nil {
 		return err
 	}
@@ -466,6 +468,9 @@ func (s *Source) NextLines(ctx context.Context) ([]source.Line, error) {
 		}
 		start := s.off
 		data, err := s.readCompleteLocked()
+		if err == nil && len(data) == 0 && s.off < s.startupEnd {
+			err = fmt.Errorf("startup end %d unreachable on resumed file", s.startupEnd)
+		}
 		if err != nil {
 			s.mu.Unlock()
 			return nil, err
@@ -994,6 +999,11 @@ func (s *Source) refreshLagLocked() {
 				s.setLagLocked(0, false)
 				return
 			}
+			dev, ino, ok := fileIdentity(pfi)
+			if !pfi.Mode().IsRegular() || !p.idOK || !ok || dev != p.dev || ino != p.ino {
+				s.setLagLocked(0, false)
+				return
+			}
 			total += maxInt64(0, pfi.Size())
 			continue
 		}
@@ -1033,6 +1043,7 @@ func (s *Source) setLagLocked(v int64, ok bool) {
 }
 
 func (s *Source) closeCurrentLocked() error {
+	s.startupEnd = 0
 	if s.f == nil {
 		return nil
 	}
@@ -1276,4 +1287,46 @@ func (s *Source) openRegular(path string) (*os.File, error) {
 		}
 	}
 	return f, nil
+}
+
+// Use the emitted cursor, never reread a potentially rewritten file here.
+func (s *Source) BindStart(from, end source.Cursor) (source.Cursor, error) {
+	p, err := parseCursor(end)
+	if err != nil {
+		return "", err
+	}
+	if p.HeadLen == 0 || p.Offset <= 0 {
+		return "", errors.New("logfile: missing first record identity")
+	}
+	if from == "" {
+		// A fresh stream normally has a durable handoff fingerprint already.
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.journal == nil || len(s.journal.entries) == 0 {
+			return from, nil
+		}
+		first := s.journal.entries[0]
+		if first.Dev != p.Dev || first.Ino != p.Ino {
+			return "", errors.New("logfile: unexpected initial handoff")
+		}
+		if first.HeadLen > 0 {
+			return from, nil
+		}
+		p.Offset = 0
+		raw, err := json.Marshal(p)
+		return source.Cursor(raw), err
+	}
+	old, err := parseCursor(from)
+	if err != nil {
+		return "", err
+	}
+	if old.Offset != 0 || old.Dev != p.Dev || old.Ino != p.Ino {
+		return "", errors.New("logfile: inconsistent generation start")
+	}
+	if old.HeadLen > 0 {
+		return from, nil
+	}
+	p.Offset = 0
+	raw, err := json.Marshal(p)
+	return source.Cursor(raw), err
 }

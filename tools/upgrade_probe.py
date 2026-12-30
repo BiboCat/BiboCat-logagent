@@ -51,7 +51,7 @@ def probe(old, kind, multiline):
 
 if __name__ == "__main__":
     old = Path(sys.argv[1]).resolve()
-    for exe, version in ((old, "0.2.3"), (BIN, "0.2.4")):
+    for exe, version in ((old, "0.2.4"), (BIN, "0.2.5")):
         assert version in subprocess.check_output([exe, "--version"], text=True)
     for sink in ("recorder", "file"):
         for multi in (False, True):
